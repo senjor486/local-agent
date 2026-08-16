@@ -1,0 +1,381 @@
+"""
+Fast Agent 节点 - 无沙箱，快速响应
+
+基于 deep_agent/nodes.py 简化，移除沙箱相关逻辑。
+"""
+
+import time
+import uuid
+from typing import Any, Dict
+
+from deepagents import create_deep_agent
+from deepagents.middleware.subagents import CompiledSubAgent, SubAgent
+from langchain_core.runnables import RunnableConfig
+
+from src.agents.core.base import get_presenter
+from src.agents.core.node_utils import (
+    build_nested_graph_configurable,
+    build_attachment_prompt_section,
+    build_human_message,
+    emit_token_usage,
+    has_image_attachments,
+    inline_image_attachments_as_data_urls,
+    isolated_nested_graph_run,
+    resolve_fallback_model,
+    resolve_model_image_url_to_base64,
+    resolve_model_supports_vision,
+)
+from src.agents.core.persona import build_persona_prompt_sections
+from src.agents.core.subagent_prompts import (
+    MAIN_AGENT_PROMPT_SECTIONS,
+    SUBAGENT_PROMPT,
+    get_memory_guide,
+)
+from src.agents.core.thinking import build_thinking_config
+from src.agents.fast_agent.context import FastAgentContext
+from src.agents.fast_agent.prompt import FAST_SYSTEM_PROMPT
+from src.infra.agent import AgentEventProcessor
+from src.infra.agent.middleware import (
+    ImageUrlToBase64Middleware,
+    PromptCachingMiddleware,
+    SemanticToolResultMiddleware,
+    SectionPromptMiddleware,
+    ToolResultBinaryMiddleware,
+    create_code_interpreter_middleware,
+    create_retry_middleware,
+)
+from src.infra.agent.middleware_subagent import SubagentActivityMiddleware
+from src.infra.backend.deepagent import create_persistent_backend_factory
+from src.infra.goal import (
+    build_goal_input,
+    build_goal_prompt_section,
+    create_goal_rubric_middleware,
+)
+from src.infra.llm.client import LLMClient
+from src.infra.logging import get_logger
+from src.infra.skill.loader import build_skills_prompt
+from src.infra.storage.checkpoint import get_async_checkpointer
+from src.infra.storage.mongodb_store import acreate_store
+from src.kernel.config import settings
+
+logger = get_logger(__name__)
+
+
+# ============================================================================
+# 节点函数
+# ============================================================================
+
+
+async def fast_agent_node(state: Dict[str, Any], config: RunnableConfig) -> Dict[str, Any]:
+    """
+    Fast Agent 主节点 - 无沙箱，快速响应
+
+    特点：
+    - 不使用沙箱（直接使用内存 backend）
+    - 支持技能（Skills）
+    - 支持长期存储（可选）
+    - 流式输出
+    """
+    start_time = time.time()
+
+    presenter = get_presenter(config)
+    configurable = config.get("configurable", {})
+    context: FastAgentContext = configurable.get("context", FastAgentContext())
+
+    # 获取 agent_options
+    agent_options = configurable.get("agent_options") or {}
+    selected_model = agent_options.get("model")  # Per-request model override
+    model_id = agent_options.get("model_id")  # Model config ID for specific channel/provider
+    resolved_model_config = agent_options.get("_resolved_model_config")
+    thinking_config = build_thinking_config(agent_options)
+
+    # 获取附件
+    attachments = state.get("attachments", [])
+
+    # 创建 LLM
+    llm_start = time.time()
+    llm = await LLMClient.get_model(
+        model=selected_model,
+        model_id=model_id,
+        model_config=resolved_model_config,
+        thinking=thinking_config,
+    )
+    llm_init_time = time.time() - llm_start
+    logger.debug(f"[FastAgent] LLM init: {llm_init_time * 1000:.3f}ms")
+
+    # 查询 fallback_model 配置
+    fallback_model_value = agent_options.get("_resolved_fallback_model")
+    if "_resolved_fallback_model" not in agent_options:
+        fallback_model_value = await resolve_fallback_model(
+            model_id, selected_model, log_prefix="[FastAgent]"
+        )
+    supports_vision = agent_options.get("_resolved_supports_vision")
+    if supports_vision is None:
+        supports_vision = await resolve_model_supports_vision(
+            model_id, selected_model, log_prefix="[FastAgent]", user_id=context.user_id
+        )
+    supports_vision = bool(supports_vision)
+    image_url_to_base64 = agent_options.get("_resolved_image_url_to_base64")
+    if image_url_to_base64 is None:
+        image_url_to_base64 = await resolve_model_image_url_to_base64(
+            model_id, selected_model, log_prefix="[FastAgent]", user_id=context.user_id
+        )
+    image_url_to_base64 = bool(image_url_to_base64)
+    if has_image_attachments(attachments):
+        supports_vision = True
+        image_url_to_base64 = True
+    attachment_prompt_section = build_attachment_prompt_section(attachments)
+
+    # 多租户隔离
+    tenant_id = context.user_id or "default"
+    assistant_id = f"assistant-{tenant_id}"
+
+    # 构建 persona + skills 提示
+    persona_sections = build_persona_prompt_sections(configurable.get("persona_system_prompt"))
+
+    skills_prompt = ""
+    if settings.ENABLE_SKILLS and context.skills:
+        try:
+            skills_start = time.time()
+            skills_prompt = await build_skills_prompt(context.skills)
+            skills_init_time = time.time() - skills_start
+            logger.debug(f"[FastAgent] Skills prompt init: {skills_init_time * 1000:.3f}ms")
+        except Exception as e:
+            logger.warning(f"Failed to build skills prompt: {e}")
+
+    # 构建记忆系统提示
+    memory_guide = get_memory_guide() if settings.ENABLE_MEMORY else ""
+
+    # 构建系统提示（persona 由 SectionPromptMiddleware 注入，保持基础提示词稳定以优化 KV 缓存）
+    system_prompt = FAST_SYSTEM_PROMPT
+
+    # 创建 backend（无沙箱，PostgreSQL 或 MongoDB 由 store 决定）
+    backend_start = time.time()
+    backend_factory = create_persistent_backend_factory(
+        assistant_id=assistant_id, user_id=context.user_id
+    )
+    backend = backend_factory(None) if callable(backend_factory) else backend_factory
+    logger.info(f"[FastAgent] Using PersistentBackend for assistant: {assistant_id}")
+    backend_init_time = time.time() - backend_start
+    logger.debug(f"[FastAgent] Backend init: {backend_init_time * 1000:.3f}ms")
+
+    # 创建 store（优先 PostgreSQL → MongoDB fallback）
+    store = await acreate_store()
+
+    # 过滤工具（懒加载 MCP 工具）
+    filtered_tools = None
+    if settings.ENABLE_MCP:
+        await context.get_tools()
+        filtered_tools = context.filter_tools() or None
+
+        if context.deferred_manager is not None and filtered_tools is not None:
+            from src.infra.tool.tool_search_tool import ToolSearchTool
+
+            search_tool = ToolSearchTool(
+                manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+            filtered_tools.append(search_tool)
+
+    # 创建内层 graph (deep agent)
+    checkpointer_start = time.time()
+    inner_checkpointer = await get_async_checkpointer(thread_id=state.get("session_id"))
+    checkpointer_init_time = time.time() - checkpointer_start
+    logger.debug(f"[FastAgent] Checkpointer init: {checkpointer_init_time * 1000:.3f}ms")
+
+    graph_compile_start = time.time()
+
+    # 自定义子代理配置 - 强制将所有中间信息保存到文件
+    subagent_base_url = configurable.get("base_url", "")
+    subagent_prompt_sections = [
+        s for s in (*persona_sections, skills_prompt, memory_guide, attachment_prompt_section) if s
+    ]
+    subagent_middleware = [
+        *create_retry_middleware(fallback_model=fallback_model_value, thinking=thinking_config),
+        ToolResultBinaryMiddleware(base_url=subagent_base_url),
+        SemanticToolResultMiddleware(),
+        SubagentActivityMiddleware(backend=backend),
+    ]
+    if image_url_to_base64:
+        subagent_middleware.append(ImageUrlToBase64Middleware())
+    if subagent_prompt_sections:
+        subagent_middleware.append(SectionPromptMiddleware(sections=subagent_prompt_sections))
+    if context.deferred_manager is not None:
+        from src.infra.agent.middleware import ToolSearchMiddleware
+
+        subagent_deferred_manager = context.deferred_manager.fork_for_scope(
+            "subagent:general-purpose"
+        )
+        subagent_middleware.append(
+            ToolSearchMiddleware(
+                deferred_manager=subagent_deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+        )
+    subagent_middleware.append(PromptCachingMiddleware())
+
+    custom_subagents: list[SubAgent | CompiledSubAgent] = [
+        {
+            "name": "general-purpose",
+            "description": "General-purpose agent for researching complex questions, searching for files and content, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you. This agent has access to all tools as the main agent.",
+            "system_prompt": SUBAGENT_PROMPT,
+            "middleware": subagent_middleware,
+        }
+    ]
+
+    # 构建中间件栈：retry → binary upload → skills+memory → memory_index → tool search → cache tag
+    # Order: stable → semi-stable → dynamic → cache breakpoint
+    user_middleware = create_retry_middleware(
+        fallback_model=fallback_model_value, thinking=thinking_config
+    )
+    user_middleware.append(ToolResultBinaryMiddleware(base_url=subagent_base_url))
+    user_middleware.append(SemanticToolResultMiddleware())
+    if image_url_to_base64:
+        user_middleware.append(ImageUrlToBase64Middleware())
+    # Skills + memory guide: session-static (one SectionPromptMiddleware, multiple blocks)
+    # persona_sections returns 0-2 blocks (role + behavior) for fine-grained KV cache
+    _prompt_sections = [
+        s
+        for s in (
+            *MAIN_AGENT_PROMPT_SECTIONS,
+            *persona_sections,
+            skills_prompt,
+            memory_guide,
+            attachment_prompt_section,
+        )
+        if s
+    ]
+    active_goal = configurable.get("active_goal")
+    goal_section = build_goal_prompt_section(active_goal)
+    if goal_section:
+        _prompt_sections.append(goal_section)
+    if _prompt_sections:
+        user_middleware.append(SectionPromptMiddleware(sections=_prompt_sections))
+    if settings.ENABLE_MEMORY and settings.NATIVE_MEMORY_INDEX_ENABLED and context.user_id:
+        from src.infra.agent.middleware import MemoryIndexMiddleware
+
+        user_middleware.append(MemoryIndexMiddleware(user_id=context.user_id))
+
+    if context.deferred_manager is not None:
+        from src.infra.agent.middleware import ToolSearchMiddleware
+
+        user_middleware.append(
+            ToolSearchMiddleware(
+                deferred_manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+        )
+
+    user_middleware.extend(create_code_interpreter_middleware(agent_options))
+    rubric_middleware = create_goal_rubric_middleware(model=llm, goal=active_goal)
+    if rubric_middleware is not None:
+        user_middleware.append(rubric_middleware)
+
+    # KV cache: tag final system block + last tool AFTER all dynamic injection
+    user_middleware.append(PromptCachingMiddleware())
+
+    inner_graph = create_deep_agent(
+        model=llm,
+        system_prompt=system_prompt,
+        backend=backend,
+        tools=filtered_tools,
+        checkpointer=inner_checkpointer,
+        store=store,
+        skills=None,
+        subagents=custom_subagents,
+        middleware=user_middleware,
+    ).with_config({"recursion_limit": settings.SESSION_MAX_RUNS_PER_SESSION})
+    graph_compile_time = time.time() - graph_compile_start
+    logger.debug(f"[FastAgent] Graph compile: {graph_compile_time * 1000:.3f}ms")
+
+    inner_config: RunnableConfig = {
+        "configurable": build_nested_graph_configurable(
+            thread_id=state.get("session_id", str(uuid.uuid4())),
+            checkpointer=inner_checkpointer,
+            backend=backend,
+            context=context,
+            disabled_skills=configurable.get("disabled_skills"),
+            enabled_skills=configurable.get("enabled_skills"),
+            base_url=configurable.get("base_url", ""),
+            trace_id=getattr(presenter, "trace_id", None),
+            presenter=presenter,
+        ),
+        "recursion_limit": config.get("recursion_limit", settings.SESSION_MAX_RUNS_PER_SESSION),
+    }
+
+    # 构建传入的新消息（包含附件）
+    # 注意：checkpointer + add_messages reducer 会自动维护历史消息，
+    # 只需传入新消息，避免与 checkpoint 中的历史消息重复。
+    user_input = state.get("input", "")
+    if supports_vision:
+        attachments = await inline_image_attachments_as_data_urls(
+            attachments,
+            base_url=configurable.get("base_url", ""),
+            force_data_url=image_url_to_base64,
+        )
+    new_message = build_human_message(user_input, attachments, supports_vision=supports_vision)
+
+    # 创建事件处理器（使用 AgentEventProcessor 处理 astream_events）
+    logger.info("[FastAgent] Creating AgentEventProcessor")
+    event_processor = AgentEventProcessor(presenter, base_url=configurable.get("base_url", ""))
+
+    if user_input and settings.ENABLE_RECOMMEND_QUESTIONS:
+        from src.agents.core.recommendations import schedule_recommend_questions_from_state
+
+        schedule_recommend_questions_from_state(
+            presenter,
+            user_input,
+            inner_graph,
+            inner_config,
+        )
+
+    logger.info("[FastAgent] Starting astream_events")
+    # 流式处理事件（不重试，直接调用）
+    try:
+        async with isolated_nested_graph_run():
+            async for event in inner_graph.astream_events(  # type: ignore[call-overload]
+                build_goal_input(new_message, active_goal, rubric_middleware=rubric_middleware),
+                inner_config,
+                version="v2",
+            ):
+                await event_processor.process_event(event)
+    finally:
+        await event_processor.flush()
+        await emit_token_usage(
+            event_processor,
+            presenter,
+            start_time,
+            model_id=model_id,
+            model=selected_model,
+        )
+    logger.info("[FastAgent] astream_events completed")
+
+    if settings.ENABLE_MEMORY and context.user_id:
+        from src.infra.memory.tools import schedule_auto_memory_capture
+
+        schedule_auto_memory_capture(context.user_id, user_input)
+
+    session_id = state.get("session_id")
+    if (
+        context.deferred_manager is not None
+        and session_id
+        and context.deferred_manager.discovered_count > 0
+    ):
+        try:
+            from src.infra.tool.deferred_manager import persist_discovered_tools
+
+            await persist_discovered_tools(
+                session_id,
+                context.deferred_manager.discovered_names,
+            )
+        except Exception:
+            pass
+
+    output_text = event_processor.output_text
+    event_processor.clear()
+
+    return {
+        "output": output_text,
+        # 历史消息由内层 checkpointer 持久化；推荐问题启动时直接读取已有 state。
+        "messages": [],
+    }

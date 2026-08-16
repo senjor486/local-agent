@@ -1,0 +1,12 @@
+services:
+  localagent:
+    # Requires Docker Desktop 4.34+ with Resources > Network > Enable host networking.
+    network_mode: host
+    ports: !reset []
+    environment:
+      # MongoDB and Redis remain published by their containers on the host.
+      MONGODB_URL: mongodb://localhost:27017
+      REDIS_URL: redis://localhost:6379/0
+      APP_BASE_URL: http://localhost:8001
+      HOST: 0.0.0.0
+      PORT: 8001

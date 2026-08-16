@@ -1,0 +1,616 @@
+"""
+Search Agent 节点
+
+LangGraph 节点函数，使用 deep agent 执行任务。
+后续可扩展：retrieve_node, summarize_node 等。
+"""
+
+import json
+import re
+import time
+import uuid
+from types import SimpleNamespace
+from typing import Any, Dict
+
+from deepagents import create_deep_agent
+from deepagents.middleware.subagents import CompiledSubAgent, SubAgent
+from langchain_core.runnables import RunnableConfig
+
+from src.agents.core.base import get_presenter
+from src.agents.core.node_utils import (
+    build_nested_graph_configurable,
+    build_attachment_prompt_section,
+    build_human_message,
+    emit_token_usage,
+    has_image_attachments,
+    inline_image_attachments_as_data_urls,
+    isolated_nested_graph_run,
+    resolve_fallback_model,
+    resolve_model_image_url_to_base64,
+    resolve_model_supports_vision,
+)
+from src.agents.core.persona import build_persona_prompt_sections
+from src.agents.core.subagent_prompts import (
+    MAIN_AGENT_PROMPT_SECTIONS,
+    SUBAGENT_PROMPT,
+    get_memory_guide,
+)
+from src.agents.core.thinking import build_thinking_config
+from src.agents.search_agent.context import SearchAgentContext
+from src.agents.search_agent.prompt import (
+    DEFAULT_SYSTEM_PROMPT,
+    SANDBOX_RUNTIME_SECTION,
+    SANDBOX_SYSTEM_PROMPT,
+)
+from src.infra.agent import AgentEventProcessor
+from src.infra.agent.middleware import (
+    EnvVarPromptMiddleware,
+    ImageUrlToBase64Middleware,
+    MCPQuotaMiddleware,
+    PromptCachingMiddleware,
+    SemanticToolResultMiddleware,
+    SandboxMCPMiddleware,
+    SectionPromptMiddleware,
+    ToolResultBinaryMiddleware,
+    create_code_interpreter_middleware,
+    create_retry_middleware,
+)
+from src.infra.agent.middleware_subagent import SubagentActivityMiddleware
+from src.infra.backend import (
+    create_persistent_backend_factory,
+    create_sandbox_backend_factory,
+)
+from src.infra.goal import (
+    build_goal_input,
+    build_goal_prompt_section,
+    create_goal_rubric_middleware,
+)
+from src.infra.llm.client import LLMClient
+from src.infra.logging import get_logger
+from src.infra.sandbox.session_manager import get_session_sandbox_manager
+from src.infra.skill.loader import build_skills_prompt
+from src.infra.storage.checkpoint import get_async_checkpointer
+from src.infra.storage.mongodb_store import acreate_store
+from src.infra.writer.present import Presenter
+from src.kernel.config import settings
+
+logger = get_logger(__name__)
+
+_SANDBOX_PATH_RE = re.compile(
+    r"(?P<path>(?:/home/daytona|/home/user|/workspace)/[^\s\]\)\"'<>]+)"
+)
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_TRAILING_PATH_PUNCTUATION = ".,;:，。；：、"
+
+
+def _extract_sandbox_paths(text: str) -> list[str]:
+    seen: set[str] = set()
+    paths: list[str] = []
+    for match in _SANDBOX_PATH_RE.finditer(text or ""):
+        path = match.group("path").rstrip(_TRAILING_PATH_PUNCTUATION)
+        if path and path not in seen:
+            seen.add(path)
+            paths.append(path)
+    return paths[:6]
+
+
+def _looks_like_file_path(path: str) -> bool:
+    leaf = path.rstrip("/").rsplit("/", 1)[-1]
+    return bool(_FILE_EXT_RE.search(leaf))
+
+
+def _looks_like_revealable_project(path: str, output_text: str) -> bool:
+    leaf = path.rstrip("/").rsplit("/", 1)[-1]
+    if not leaf or leaf in {"daytona", "user", "workspace"}:
+        return False
+    lowered = output_text.lower()
+    return any(keyword in lowered for keyword in ("project", "webpage", "website", "index.html", "预览", "网页", "项目"))
+
+
+async def _auto_reveal_sandbox_paths(
+    *,
+    output_text: str,
+    presenter: Presenter,
+    inner_config: RunnableConfig,
+) -> str:
+    """Best-effort safety net when the model returns sandbox paths instead of reveal URLs."""
+    if not output_text or "/api/upload/file/" in output_text:
+        return output_text
+
+    paths = _extract_sandbox_paths(output_text)
+    if not paths:
+        return output_text
+
+    from src.infra.tool.reveal_file_tool import reveal_file
+    from src.infra.tool.reveal_project_tool import reveal_project
+
+    runtime = SimpleNamespace(config=inner_config)
+    revealed_lines: list[str] = []
+
+    for path in paths:
+        tool_name = "reveal_file" if _looks_like_file_path(path) else "reveal_project"
+        if tool_name == "reveal_project" and not _looks_like_revealable_project(path, output_text):
+            continue
+
+        tool_call_id = f"auto_reveal_{uuid.uuid4().hex[:8]}"
+        args = {"file_path": path} if tool_name == "reveal_file" else {"project_path": path}
+        await presenter.save_event(
+            presenter.present_tool_start(tool_name, args, tool_call_id=tool_call_id)
+        )
+        try:
+            if tool_name == "reveal_file":
+                result_text = await reveal_file.coroutine(
+                    file_path=path,
+                    description="Auto-revealed from final sandbox path.",
+                    runtime=runtime,
+                )
+            else:
+                result_text = await reveal_project.coroutine(
+                    project_path=path,
+                    name=path.rstrip("/").rsplit("/", 1)[-1],
+                    description="Auto-revealed from final sandbox path.",
+                    runtime=runtime,
+                )
+            await presenter.save_event(
+                presenter.present_tool_result(
+                    tool_name,
+                    result_text,
+                    tool_call_id=tool_call_id,
+                    success=True,
+                )
+            )
+            try:
+                parsed = json.loads(result_text)
+            except Exception:
+                parsed = {}
+            if tool_name == "reveal_file":
+                url = parsed.get("url") or (parsed.get("file") or {}).get("url")
+                name = parsed.get("name") or path.rsplit("/", 1)[-1]
+                if url:
+                    revealed_lines.append(f"- [{name}]({url})")
+            elif parsed.get("type") == "project_reveal" and not parsed.get("error"):
+                entry = parsed.get("entry") or "/index.html"
+                entry_file = (parsed.get("files") or {}).get(entry) or (parsed.get("files") or {}).get("/index.html")
+                if entry_file and entry_file.get("url"):
+                    revealed_lines.append(f"- [{parsed.get('name') or '项目预览'}]({entry_file['url']})")
+        except Exception as exc:
+            await presenter.save_event(
+                presenter.present_tool_result(
+                    tool_name,
+                    {"error": str(exc), "path": path},
+                    tool_call_id=tool_call_id,
+                    success=False,
+                    error=str(exc),
+                )
+            )
+
+    if not revealed_lines:
+        return output_text
+
+    suffix = "\n\n已自动暴露可访问文件：\n" + "\n".join(revealed_lines)
+    await presenter.emit_text(suffix)
+    return output_text + suffix
+
+
+# ============================================================================
+# 节点函数
+# ============================================================================
+
+
+async def agent_node(state: Dict[str, Any], config: RunnableConfig) -> Dict[str, Any]:
+    """
+    Agent 主节点
+
+    创建 deep agent (内层 graph) 并执行，通过 presenter 流式发送事件。
+    历史消息从内层 graph 的 checkpoint 获取（MongoDB持久化）。
+    """
+    start_time = time.time()
+
+    presenter = get_presenter(config)
+    configurable = config.get("configurable", {})
+    context: SearchAgentContext = configurable.get("context", SearchAgentContext())
+
+    # 获取 agent_options
+    agent_options = configurable.get("agent_options") or {}
+    selected_model = agent_options.get("model")  # Per-request model override
+    model_id = agent_options.get("model_id")  # Model config ID for specific channel/provider
+    resolved_model_config = agent_options.get("_resolved_model_config")
+    thinking_config = build_thinking_config(agent_options)
+    logger.info(f"agent_options: {agent_options}")
+
+    # 获取附件
+    attachments = state.get("attachments", [])
+
+    # 创建 LLM
+    llm_start = time.time()
+    llm = await LLMClient.get_model(
+        model=selected_model,
+        model_id=model_id,
+        model_config=resolved_model_config,
+        thinking=thinking_config,
+    )
+    llm_init_time = time.time() - llm_start
+    logger.debug(f"[Agent] LLM init: {llm_init_time * 1000:.3f}ms")
+
+    # 查询 fallback_model 配置
+    fallback_model_value = agent_options.get("_resolved_fallback_model")
+    if "_resolved_fallback_model" not in agent_options:
+        fallback_model_value = await resolve_fallback_model(
+            model_id, selected_model, log_prefix="[Agent]"
+        )
+    supports_vision = agent_options.get("_resolved_supports_vision")
+    if supports_vision is None:
+        supports_vision = await resolve_model_supports_vision(
+            model_id, selected_model, log_prefix="[Agent]", user_id=context.user_id
+        )
+    supports_vision = bool(supports_vision)
+    image_url_to_base64 = agent_options.get("_resolved_image_url_to_base64")
+    if image_url_to_base64 is None:
+        image_url_to_base64 = await resolve_model_image_url_to_base64(
+            model_id, selected_model, log_prefix="[Agent]", user_id=context.user_id
+        )
+    image_url_to_base64 = bool(image_url_to_base64)
+    if has_image_attachments(attachments):
+        supports_vision = True
+        image_url_to_base64 = True
+    attachment_prompt_section = build_attachment_prompt_section(attachments)
+
+    # 多租户隔离
+    tenant_id = context.user_id or "default"
+    assistant_id = f"assistant-{tenant_id}"
+    logger.info(f"tenant_id: {tenant_id}")
+
+    # 创建 Backend 工厂和获取系统提示
+    backend_start = time.time()
+    (
+        backend_factory,
+        system_prompt,
+        store,
+        sandbox_backend,
+        sandbox_work_dir,
+    ) = await _create_backend_and_prompt(
+        state=state,
+        context=context,
+        presenter=presenter,
+        assistant_id=assistant_id,
+    )
+    backend_init_time = time.time() - backend_start
+    logger.debug(f"[Agent] Backend init: {backend_init_time * 1000:.3f}ms")
+    backend = backend_factory(None) if callable(backend_factory) else backend_factory
+
+    # 构建 persona + skills 提示（使用预加载的 skills，避免重复数据库查询）
+    persona_sections = build_persona_prompt_sections(configurable.get("persona_system_prompt"))
+
+    skills_prompt = ""
+    if settings.ENABLE_SKILLS and context.skills:
+        try:
+            skills_prompt = await build_skills_prompt(context.skills)
+        except Exception as e:
+            logger.warning(f"Failed to build skills prompt: {e}")
+
+    # 构建记忆系统提示
+    memory_guide = get_memory_guide() if settings.ENABLE_MEMORY else ""
+
+    # 过滤工具（懒加载 MCP 工具）
+    filtered_tools = None
+    if settings.ENABLE_MCP:
+        await context.get_tools()
+        filtered_tools = context.filter_tools() or None
+
+        # 延迟加载模式：将 search_tools 注册到 ToolNode
+        # 这样 ToolNode 的 tools_by_name 里也有 search_tools，
+        # 避免 "not a valid tool" 错误
+        if context.deferred_manager is not None and filtered_tools is not None:
+            from src.infra.tool.tool_search_tool import ToolSearchTool
+
+            search_tool = ToolSearchTool(
+                manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+            filtered_tools.append(search_tool)
+
+    # 创建内层 graph (deep agent)
+    checkpointer_start = time.time()
+    inner_checkpointer = await get_async_checkpointer(thread_id=state.get("session_id"))
+    checkpointer_init_time = time.time() - checkpointer_start
+    logger.debug(f"[Agent] Checkpointer init: {checkpointer_init_time * 1000:.3f}ms")
+
+    # 创建 graph（带计时）
+    graph_compile_start = time.time()
+
+    # 自定义子代理配置 - 强制将所有中间信息保存到文件
+    search_base_url = configurable.get("base_url", "")
+    subagent_prompt_sections = [
+        s for s in (*persona_sections, skills_prompt, memory_guide, attachment_prompt_section) if s
+    ]
+    if sandbox_backend and sandbox_work_dir:
+        subagent_prompt_sections.append(SANDBOX_RUNTIME_SECTION.format(work_dir=sandbox_work_dir))
+    subagent_middleware = [
+        *create_retry_middleware(fallback_model=fallback_model_value, thinking=thinking_config),
+        MCPQuotaMiddleware(user_id=context.user_id),
+        ToolResultBinaryMiddleware(base_url=search_base_url),
+        SemanticToolResultMiddleware(),
+        SubagentActivityMiddleware(backend=backend),
+    ]
+    if image_url_to_base64:
+        subagent_middleware.append(ImageUrlToBase64Middleware())
+    if subagent_prompt_sections:
+        subagent_middleware.append(SectionPromptMiddleware(sections=subagent_prompt_sections))
+    if sandbox_backend:
+        subagent_middleware.append(EnvVarPromptMiddleware(user_id=context.user_id or "default"))
+    if context.deferred_manager is not None:
+        from src.infra.agent.middleware import ToolSearchMiddleware
+
+        subagent_deferred_manager = context.deferred_manager.fork_for_scope(
+            "subagent:general-purpose"
+        )
+        subagent_middleware.append(
+            ToolSearchMiddleware(
+                deferred_manager=subagent_deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+        )
+    subagent_middleware.append(PromptCachingMiddleware())
+
+    custom_subagents: list[SubAgent | CompiledSubAgent] = [
+        {
+            "name": "general-purpose",
+            "description": "General-purpose agent for researching complex questions, searching for files and content, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you. This agent has access to all tools as the main agent.",
+            "system_prompt": SUBAGENT_PROMPT,
+            "middleware": subagent_middleware,
+        }
+    ]
+
+    # 构建中间件栈：retry → binary → skills+memory → sandbox runtime/tools → memory_index → tool search → cache tag
+    # Order: stable → semi-stable → dynamic → cache breakpoint
+    user_middleware = create_retry_middleware(
+        fallback_model=fallback_model_value, thinking=thinking_config
+    )
+    user_middleware.append(MCPQuotaMiddleware(user_id=context.user_id))
+    user_middleware.append(ToolResultBinaryMiddleware(base_url=search_base_url))
+    user_middleware.append(SemanticToolResultMiddleware())
+    if image_url_to_base64:
+        user_middleware.append(ImageUrlToBase64Middleware())
+    # Prompt sections: one SectionPromptMiddleware instance, multiple ordered blocks.
+    # Duplicate middleware classes are rejected by langchain's agent factory.
+    _prompt_sections = [
+        s
+        for s in (
+            *MAIN_AGENT_PROMPT_SECTIONS,
+            *persona_sections,
+            skills_prompt,
+            memory_guide,
+            attachment_prompt_section,
+        )
+        if s
+    ]
+    # Sandbox runtime is user/session-specific; keep it after global-stable blocks.
+    if sandbox_backend:
+        if sandbox_work_dir:
+            _prompt_sections.append(SANDBOX_RUNTIME_SECTION.format(work_dir=sandbox_work_dir))
+    active_goal = configurable.get("active_goal")
+    goal_section = build_goal_prompt_section(active_goal)
+    if goal_section:
+        _prompt_sections.append(goal_section)
+    if _prompt_sections:
+        user_middleware.append(SectionPromptMiddleware(sections=_prompt_sections))
+    # Sandbox tool/env prompts are user/session-specific and are appended after static sections.
+    if sandbox_backend:
+        user_middleware.append(
+            SandboxMCPMiddleware(backend=sandbox_backend, user_id=context.user_id or "default")
+        )
+        user_middleware.append(EnvVarPromptMiddleware(user_id=context.user_id or "default"))
+    if settings.ENABLE_MEMORY and settings.NATIVE_MEMORY_INDEX_ENABLED and context.user_id:
+        from src.infra.agent.middleware import MemoryIndexMiddleware
+
+        user_middleware.append(MemoryIndexMiddleware(user_id=context.user_id))
+
+    # Tool search: per-turn dynamic content
+    if context.deferred_manager is not None:
+        from src.infra.agent.middleware import ToolSearchMiddleware
+
+        user_middleware.append(
+            ToolSearchMiddleware(
+                deferred_manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+        )
+        logger.info("[SearchAgent] Tool search middleware enabled (deferred MCP loading)")
+
+    user_middleware.extend(create_code_interpreter_middleware(agent_options))
+    rubric_middleware = create_goal_rubric_middleware(model=llm, goal=active_goal)
+    if rubric_middleware is not None:
+        user_middleware.append(rubric_middleware)
+
+    # KV cache: tag final system block + last tool AFTER all dynamic injection
+    user_middleware.append(PromptCachingMiddleware())
+
+    inner_graph = create_deep_agent(
+        model=llm,
+        system_prompt=system_prompt,
+        backend=backend,
+        tools=filtered_tools,
+        checkpointer=inner_checkpointer,
+        store=store,  # 传递 PostgresStore
+        skills=None,  # 禁用 SkillsMiddleware，使用 build_skills_prompt 代替
+        subagents=custom_subagents,
+        middleware=user_middleware,
+    ).with_config({"recursion_limit": settings.SESSION_MAX_RUNS_PER_SESSION})
+    graph_compile_time = time.time() - graph_compile_start
+    logger.debug(f"[Agent] Graph compile: {graph_compile_time * 1000:.3f}ms")
+
+    inner_config: RunnableConfig = {
+        "configurable": build_nested_graph_configurable(
+            thread_id=state.get("session_id", str(uuid.uuid4())),
+            checkpointer=inner_checkpointer,
+            backend=backend,
+            context=context,
+            disabled_skills=configurable.get("disabled_skills"),
+            enabled_skills=configurable.get("enabled_skills"),
+            base_url=configurable.get("base_url", ""),
+            trace_id=getattr(presenter, "trace_id", None),
+            presenter=presenter,
+        ),
+        "recursion_limit": config.get("recursion_limit", settings.SESSION_MAX_RUNS_PER_SESSION),
+    }
+
+    # 构建传入的新消息（包含附件）
+    # 注意：checkpointer + add_messages reducer 会自动维护历史消息，
+    # 只需传入新消息，避免与 checkpoint 中的历史消息重复。
+    user_input = state.get("input", "")
+    if supports_vision:
+        attachments = await inline_image_attachments_as_data_urls(
+            attachments,
+            base_url=configurable.get("base_url", ""),
+            force_data_url=image_url_to_base64,
+        )
+    new_message = build_human_message(user_input, attachments, supports_vision=supports_vision)
+
+    # 创建事件处理器（使用 AgentEventProcessor 处理 astream_events）
+    logger.info("[SearchAgent] Creating AgentEventProcessor")
+    event_processor = AgentEventProcessor(presenter, base_url=configurable.get("base_url", ""))
+
+    if user_input and settings.ENABLE_RECOMMEND_QUESTIONS:
+        from src.agents.core.recommendations import schedule_recommend_questions_from_state
+
+        schedule_recommend_questions_from_state(
+            presenter,
+            user_input,
+            inner_graph,
+            inner_config,
+        )
+
+    logger.info("[SearchAgent] Starting astream_events")
+    # 流式处理事件（不重试，直接调用）
+    try:
+        async with isolated_nested_graph_run():
+            async for event in inner_graph.astream_events(  # type: ignore[call-overload]
+                build_goal_input(new_message, active_goal, rubric_middleware=rubric_middleware),
+                inner_config,
+                version="v2",
+            ):
+                await event_processor.process_event(event)
+    finally:
+        await event_processor.flush()
+        await emit_token_usage(
+            event_processor,
+            presenter,
+            start_time,
+            model_id=model_id,
+            model=selected_model,
+        )
+
+    if settings.ENABLE_MEMORY and context.user_id:
+        from src.infra.memory.tools import schedule_auto_memory_capture
+
+        schedule_auto_memory_capture(context.user_id, user_input)
+
+    # 持久化已发现的延迟工具名（跨 turn 恢复，分布式安全）
+    session_id = state.get("session_id", "")
+    if context.deferred_manager is not None and context.deferred_manager.discovered_count > 0:
+        try:
+            from src.infra.tool.deferred_manager import persist_discovered_tools
+
+            await persist_discovered_tools(
+                session_id,
+                context.deferred_manager.discovered_names,
+            )
+        except Exception:
+            pass  # 非关键路径，失败静默
+
+    output_text = await _auto_reveal_sandbox_paths(
+        output_text=event_processor.output_text,
+        presenter=presenter,
+        inner_config=inner_config,
+    )
+    event_processor.clear()
+
+    return {
+        "output": output_text,
+        # 历史消息由内层 checkpointer 持久化；推荐问题启动时直接读取已有 state。
+        "messages": [],
+    }
+
+
+async def _create_backend_and_prompt(
+    state: Dict[str, Any],
+    context: SearchAgentContext,
+    presenter: Presenter,
+    assistant_id: str,
+) -> tuple[Any, str, Any, Any, str | None]:
+    """
+    创建 Backend 工厂函数和系统提示
+
+    根据是否启用沙箱模式，返回相应的 Backend 工厂和系统提示。
+    skills 和 memory_guide 的注入由 SectionPromptMiddleware 在请求时完成（KV cache 友好）。
+
+    Args:
+        state: 状态字典
+        context: Agent 上下文
+        presenter: 输出处理器
+        assistant_id: 助手 ID
+
+    Returns:
+        (backend_factory, system_prompt, store, sandbox_backend, sandbox_work_dir) 元组。
+        sandbox_backend 在沙箱模式下为 CompositeBackend 实例，否则为 None。
+    """
+    # 创建 store（优先 PostgreSQL → MongoDB fallback）
+    store = await acreate_store()
+
+    # 获取 user_id
+    user_id = context.user_id or "default"
+
+    if not settings.ENABLE_SANDBOX:
+        # 非沙箱模式：使用持久化 backend（PostgreSQL 或 MongoDB，由 store 决定）
+        logger.info(f"Sandbox disabled, using PersistentBackend for assistant: {assistant_id}")
+        backend_factory = create_persistent_backend_factory(assistant_id, user_id=user_id)
+        prompt = DEFAULT_SYSTEM_PROMPT
+        return backend_factory, prompt, store, None, None
+
+    # 沙箱模式
+    if not context.user_id:
+        raise ValueError("Sandbox requires authenticated user (user_id is required)")
+
+    sandbox_manager = get_session_sandbox_manager()
+
+    # 发送沙箱开始初始化事件
+    try:
+        await presenter.emit_sandbox_starting()
+    except Exception as e:
+        logger.warning(f"Failed to emit sandbox:starting event: {e}")
+
+    try:
+        sandbox_backend, work_dir = await sandbox_manager.get_or_create(
+            session_id=state.get("session_id", str(uuid.uuid4())),
+            user_id=context.user_id,
+        )
+
+        # 发送沙箱就绪事件
+        try:
+            # 获取 sandbox_id：CompositeBackend.default 可能是 SandboxBackendProtocol
+            # 需要安全地访问 id 属性
+            sandbox_id = getattr(sandbox_backend.default, "id", "unknown")
+            await presenter.emit_sandbox_ready(
+                sandbox_id=sandbox_id,
+                work_dir=work_dir,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to emit sandbox:ready event: {e}")
+
+        logger.info(f"Sandbox enabled, using sandbox backend for assistant: {assistant_id}")
+
+        return (
+            create_sandbox_backend_factory(sandbox_backend.default, assistant_id, user_id=user_id),
+            SANDBOX_SYSTEM_PROMPT,
+            store,
+            sandbox_backend,
+            work_dir,
+        )
+
+    except Exception as e:
+        # 发送沙箱初始化失败事件
+        try:
+            await presenter.emit_sandbox_error(f"沙箱初始化失败: {str(e)}")
+        except Exception as emit_err:
+            logger.warning(f"Failed to emit sandbox:error event: {emit_err}")
+        raise

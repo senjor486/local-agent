@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LocalAgent</title>
+    <link rel="stylesheet" href="/styles.css?v=20260804-tight-sidebar-lists" />
+  </head>
+  <body>
+    <main id="auth-shell" class="auth-shell">
+      <section class="auth-copy">
+        <div class="brand-row"><span class="brand-mark">LA</span><span>LocalAgent</span></div>
+        <p class="eyebrow">Agent 运行工作台</p>
+        <h1>可运行、可追踪、可扩展的本地 Agent 工作台</h1>
+        <p class="hero-copy">支持 Fast、Search、Team 三类 Agent，提供流式对话、工具调用时间线、任务计划、checkpoint 恢复、沙箱执行、MCP 工具接入、Skills 扩展和多模型配置。</p>
+      </section>
+      <section class="auth-panel">
+        <div class="auth-tabs">
+          <button id="show-login" class="tab active" type="button">登录</button>
+          <button id="show-register" class="tab" type="button">注册</button>
+        </div>
+        <form id="login-form" class="auth-form">
+          <label>用户名<input name="username" autocomplete="username" value="demo" required /></label>
+          <label>密码<input name="password" type="password" autocomplete="current-password" value="demo12345" required /></label>
+          <button class="primary-button" type="submit">进入工作台</button>
+        </form>
+        <form id="register-form" class="auth-form hidden">
+          <label>显示名称<input name="display_name" placeholder="你的名字" /></label>
+          <label>用户名<input name="username" autocomplete="username" required /></label>
+          <label>密码<input name="password" type="password" autocomplete="new-password" required /></label>
+          <button class="primary-button" type="submit">创建账号</button>
+        </form>
+        <div id="auth-error" class="inline-error hidden"></div>
+      </section>
+    </main>
+
+    <main id="app-shell" class="app-shell hidden">
+      <nav class="rail">
+        <button id="home-button" class="rail-brand" type="button" title="聊天">LA</button>
+        <button id="new-session" class="rail-button" type="button" title="新会话">+</button>
+        <div class="rail-user">
+          <button id="user-menu-button" class="rail-avatar" type="button" title="用户菜单">U</button>
+          <div id="user-menu" class="user-menu hidden">
+            <button id="open-settings" type="button">用户设置</button>
+            <button id="logout-button" type="button">退出账号</button>
+          </div>
+        </div>
+      </nav>
+
+      <aside id="sessions-pane" class="sessions-pane">
+        <div class="pane-header">
+          <div><p class="eyebrow">工作区</p><h2>会话</h2></div>
+          <span id="session-count" class="count-pill">0</span>
+        </div>
+        <div class="projects-header">
+          <div><p class="eyebrow">工作区</p><strong>项目</strong></div>
+          <button id="create-project" class="icon-button" type="button" title="新建项目">+</button>
+        </div>
+        <ul id="project-list" class="project-list"></ul>
+        <ul id="session-list" class="session-list"></ul>
+      </aside>
+
+      <section id="chat-view" class="chat-pane">
+        <header class="topbar">
+          <div><p id="active-agent-label" class="eyebrow">Fast Agent</p><h1 id="active-session">新会话</h1></div>
+          <div class="topbar-actions">
+            <span id="run-status-pill" class="status-pill idle">idle</span>
+            <button id="cancel-run" class="ghost-button" type="button" disabled>取消</button>
+            <button id="resume-run" class="ghost-button" type="button">恢复</button>
+          </div>
+        </header>
+        <div id="message-stream" class="message-stream"></div>
+        <div id="approval-dock" class="approval-dock hidden" aria-live="polite"></div>
+        <form id="chat-form" class="composer">
+          <textarea id="message" rows="3" placeholder="让 Agent 检查 checkpoint、工具调用或项目文件，也可以直接粘贴图片..."></textarea>
+          <div id="attachment-preview" class="attachment-preview hidden"></div>
+          <input id="image-input" class="hidden" type="file" accept="image/*" multiple />
+          <div class="composer-row">
+            <label class="select-field">Agent<select id="agent"></select></label>
+            <label id="team-select-field" class="select-field hidden">Team<select id="team"><option value="">未选择团队</option></select></label>
+            <div class="run-meta">
+              <button id="team-picker-button" class="ghost-button team-picker-button hidden" type="button">团队：未指定</button>
+              <button id="add-image" class="ghost-button" type="button">添加图片</button>
+              <span id="active-run">暂无运行</span>
+              <button id="send-button" class="send-button" type="submit">发送</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <section id="settings-view" class="settings-view hidden">
+        <header class="topbar settings-topbar">
+          <div><p class="eyebrow">用户设置</p><h1>模型 / MCP / Skills</h1></div>
+          <button id="back-to-chat" class="ghost-button" type="button">返回聊天</button>
+        </header>
+
+        <div class="settings-layout">
+          <section class="settings-card">
+            <div class="section-title">
+              <div><p class="eyebrow">模型</p><h2>模型配置</h2></div>
+              <button id="show-llm-form" class="mini-button" type="button">添加模型</button>
+            </div>
+            <div class="settings-summary">管理多个模型网关、API Key 和模型名；运行时优先使用已启用的默认模型。</div>
+            <form id="llm-settings-form" class="settings-form hidden">
+              <label>配置名称<input name="name" placeholder="主力模型 / 备用模型" required /></label>
+              <label>Base URL<input name="api_base" placeholder="https://api.openai.com/v1" required /></label>
+              <label>API Key<input name="api_key" type="password" placeholder="不同模型网关可以使用不同 Key" /></label>
+              <label>模型名<input name="model" placeholder="gpt-5.4" required /></label>
+              <label class="check-row"><input name="supports_vision" type="checkbox" /> 支持图片输入</label>
+              <label class="check-row"><input name="image_url_to_base64" type="checkbox" /> 图片以内联 Base64 发送</label>
+              <label class="check-row"><input name="enabled" type="checkbox" checked /> 启用</label>
+              <button class="primary-button" type="submit">添加模型配置</button>
+              <div id="llm-settings-note" class="settings-note">可以保存多个 Base URL / API Key / 模型名；默认使用已启用且设为默认的模型。</div>
+            </form>
+            <div id="llm-profile-list" class="resource-list"></div>
+          </section>
+
+          <section class="settings-card">
+            <div class="section-title">
+              <div><p class="eyebrow">工具</p><h2>MCP 服务</h2></div>
+              <button id="show-mcp-form" class="mini-button" type="button">添加 MCP</button>
+            </div>
+            <form id="mcp-form" class="settings-form hidden">
+              <label>LocalAgent / MCP JSON<textarea name="mcp_json" rows="9" placeholder='{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/workspace"],"env":{}}}}' required></textarea></label>
+              <label class="check-row"><input name="enabled" type="checkbox" checked /> 启用</label>
+              <button class="primary-button" type="submit">导入 MCP 配置</button>
+              <div class="settings-note">使用标准 MCP 配置格式：{"mcpServers": {"name": {"command": "...", "args": [], "env": {}}}}。</div>
+            </form>
+            <div id="mcp-list" class="resource-list"></div>
+          </section>
+
+          <section id="admin-mcp-card" class="settings-card hidden">
+            <div class="section-title">
+              <div><p class="eyebrow">Admin</p><h2>System MCP</h2></div>
+              <button id="show-admin-mcp-form" class="mini-button" type="button">添加系统 MCP</button>
+            </div>
+            <div class="settings-summary">由管理员维护，可按角色控制哪些用户能使用。连接配置不会显示给普通用户。</div>
+            <form id="admin-mcp-form" class="settings-form hidden">
+              <label>服务名称<input name="name" placeholder="company-search" required /></label>
+              <label>传输方式<select name="transport"><option value="streamable_http">Streamable HTTP</option><option value="sse">SSE</option><option value="sandbox">Sandbox / stdio</option></select></label>
+              <label>服务 URL<input name="url" placeholder="https://mcp.example.com/mcp" /></label>
+              <label>stdio 命令<input name="command" placeholder="npx -y example-mcp" /></label>
+              <label>请求头 JSON<textarea name="headers" rows="3" placeholder='{"Authorization":"Bearer ..."}'></textarea></label>
+              <fieldset class="role-access-field"><legend>允许使用的角色</legend><div id="admin-mcp-role-options" class="role-options"></div><small>不勾选表示所有已登录角色均可使用。</small></fieldset>
+              <label class="check-row"><input name="enabled" type="checkbox" checked /> 启用</label>
+              <button class="primary-button" type="submit">保存系统 MCP</button>
+            </form>
+            <div id="admin-mcp-list" class="resource-list"></div>
+          </section>
+
+          <section class="settings-card">
+            <div class="section-title">
+              <div><p class="eyebrow">能力</p><h2>Skills</h2></div>
+              <button id="show-skill-form" class="mini-button" type="button">导入 Skill</button>
+            </div>
+            <div class="skill-layout">
+              <form id="skill-form" class="settings-form hidden skill-import-panel">
+                <label>Skill 名称<input name="name" placeholder="my-skill" required /></label>
+                <label>描述<input name="description" placeholder="说明什么任务应该使用这个 Skill" /></label>
+                <label>Skill 文件或 ZIP<input name="file" type="file" accept=".md,.txt,.json,.py,.zip" /></label>
+                <label>SKILL.md 内容<textarea name="content" rows="8" placeholder="可以直接粘贴 SKILL.md；ZIP/GitHub 会自动解析多文件树。"></textarea></label>
+                <label class="check-row"><input name="enabled" type="checkbox" checked /> 启用</label>
+                <div class="settings-actions">
+                  <button class="primary-button" type="submit">导入 Skill</button>
+                  <button id="preview-skill-zip" class="ghost-button" type="button">预览 ZIP</button>
+                </div>
+                <div id="skill-preview" class="skill-preview"></div>
+                <div class="settings-divider"></div>
+                <label>GitHub 仓库<input name="github_url" placeholder="https://github.com/owner/repo" /></label>
+                <label>分支<input name="github_branch" placeholder="main" /></label>
+                <div class="settings-actions">
+                  <button id="preview-github-skill" class="ghost-button" type="button">预览 GitHub Skills</button>
+                  <button id="install-github-skill" class="ghost-button" type="button">安装选中 GitHub Skills</button>
+                </div>
+              </form>
+
+              <div class="skill-workbench">
+                <aside class="skill-browser">
+                  <div class="skill-browser-head">
+                    <strong>我的 Skills</strong>
+                    <span id="skill-count" class="count-pill">0</span>
+                  </div>
+                  <div id="skill-list" class="resource-list skill-list"></div>
+                </aside>
+                <section id="skill-editor" class="skill-editor">
+                  <div class="empty-state compact">选择一个 Skill 后，可以像文件树一样编辑 `SKILL.md` 和辅助脚本/模板文件。</div>
+                </section>
+              </div>
+
+              <section class="skill-marketplace">
+                <div class="skill-browser-head">
+                  <div>
+                    <strong>Marketplace</strong>
+                    <span>浏览可安装 Skill，安装后进入上方“我的 Skills”。</span>
+                  </div>
+                  <div class="marketplace-controls">
+                    <input id="skill-marketplace-search" placeholder="搜索 Skill / 标签" />
+                    <button id="refresh-skill-marketplace" class="mini-button" type="button">刷新</button>
+                  </div>
+                </div>
+                <button id="show-marketplace-publish" class="mini-button" type="button">发布我的 Skill</button>
+                <form id="marketplace-publish-form" class="settings-form hidden marketplace-publish-form">
+                  <label>来源 Skill<select name="source_skill_name" id="marketplace-source-skill"></select></label>
+                  <label>Marketplace 名称<input name="marketplace_name" placeholder="customer-support" required /></label>
+                  <label>描述<input name="description" placeholder="这个 Skill 适合处理什么任务" /></label>
+                  <label>标签<input name="tags" placeholder="support, writing" /></label>
+                  <label>版本<input name="version" value="1.0.0" /></label>
+                  <button class="primary-button" type="submit">发布到 Marketplace</button>
+                </form>
+                <div id="skill-marketplace-list" class="marketplace-list"></div>
+                <div id="skill-marketplace-detail" class="marketplace-detail"></div>
+              </section>
+            </div>
+          </section>
+
+          <section class="settings-card memory-settings-card">
+            <div class="section-title">
+              <div><p class="eyebrow">长期上下文</p><h2>Memory 记忆</h2></div>
+              <span id="settings-memory-status" class="state-badge muted">未加载</span>
+            </div>
+            <div class="settings-summary">
+              保存跨会话的用户偏好、项目背景、反馈规则和外部参考。Memory 与 checkpoint 不同：它只保存可复用的语义事实，不保存任务执行状态。
+            </div>
+            <form id="memory-form" class="settings-form">
+              <label>记忆内容<textarea name="content" rows="4" placeholder="例如：我偏好使用中文回答，代码修改前先检查现有实现。" required></textarea></label>
+              <div class="memory-form-grid">
+                <label>类型<select name="context">
+                  <option value="user">用户偏好</option>
+                  <option value="feedback">反馈规则</option>
+                  <option value="project">项目背景</option>
+                  <option value="reference">外部参考</option>
+                </select></label>
+                <label>标题<input name="title" placeholder="可选，系统会自动生成" /></label>
+                <label>标签<input name="tags" placeholder="用逗号分隔，可选" /></label>
+              </div>
+              <div class="settings-actions">
+                <button class="primary-button" type="submit">保存记忆</button>
+                <button id="refresh-memory" class="ghost-button" type="button">刷新列表</button>
+              </div>
+              <div id="memory-settings-note" class="settings-note">Memory 默认由环境变量 ENABLE_MEMORY 控制。</div>
+            </form>
+            <div class="memory-toolbar">
+              <input id="memory-search" placeholder="搜索标题、摘要或记忆内容" />
+              <select id="memory-type-filter">
+                <option value="">全部类型</option>
+                <option value="user">用户</option>
+                <option value="feedback">反馈</option>
+                <option value="project">项目</option>
+                <option value="reference">参考</option>
+              </select>
+            </div>
+            <div id="memory-settings-summary" class="memory-summary-grid"></div>
+            <div id="memory-list" class="memory-list"></div>
+          </section>
+
+          <section class="settings-card danger-card">
+            <div class="section-title">
+              <div><p class="eyebrow">Sandbox</p><h2>沙箱管理</h2></div>
+              <button id="reset-sandbox" class="mini-button danger-button" type="button">重置当前沙箱</button>
+            </div>
+            <div class="settings-summary danger-summary">
+              重置会删除当前用户绑定的 Daytona/E2B 沙箱，并清除 MongoDB 里的 sandbox 绑定。下一次 SearchAgent 运行会创建一个全新的沙箱。
+            </div>
+            <div id="sandbox-reset-note" class="settings-note">仅在调试、项目目录污染、远程沙箱异常时使用。普通任务不需要手动重置。</div>
+          </section>
+        </div>
+      </section>
+
+      <aside id="inspector-pane" class="inspector-pane">
+        <section class="inspector-section runtime-card">
+          <div class="pane-header compact"><div><p class="eyebrow">运行时</p><h2>运行概览</h2></div><button id="refresh-status" class="mini-button" type="button">刷新</button></div>
+          <div class="runtime-grid">
+            <div><span>会话</span><strong id="session-id-view">new</strong></div>
+            <div><span>Run</span><strong id="run-id-view">none</strong></div>
+            <div><span>模式</span><strong id="runtime-mode-view">local</strong></div>
+            <div><span>事件</span><strong id="event-count-view">0</strong></div>
+            <div><span>工具</span><strong id="tool-count-view">0</strong></div>
+            <div><span>用户</span><strong id="user-view">anonymous</strong></div>
+          </div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-title"><div><p class="eyebrow">执行过程</p><h2>工具时间线</h2></div><span id="timeline-count" class="count-pill">0</span></div>
+          <div id="tool-timeline" class="tool-timeline"></div>
+        </section>
+
+        <div class="inspector-pair">
+          <section class="inspector-section compact-card">
+            <div class="section-title"><h2>Checkpoint</h2><span id="checkpoint-status" class="state-badge muted">unknown</span></div>
+            <div id="checkpoint-panel" class="diagnostic-panel"></div>
+          </section>
+          <section class="inspector-section compact-card">
+            <div class="section-title"><h2>Skills</h2><span id="skills-status" class="state-badge muted">unknown</span></div>
+            <div id="skills-panel" class="diagnostic-panel"></div>
+          </section>
+        </div>
+
+          <section class="inspector-section">
+            <div class="section-title"><div><p class="eyebrow">集成状态</p><h2>MCP / Sandbox</h2></div></div>
+            <div id="mcp-panel" class="integration-panel"></div>
+            <div id="sandbox-panel" class="integration-panel"></div>
+          </section>
+
+          <section class="inspector-section compact-card">
+            <div class="section-title"><h2>Memory</h2><span id="memory-status" class="state-badge muted">unknown</span></div>
+            <div id="memory-panel" class="diagnostic-panel"></div>
+          </section>
+
+        <section class="inspector-section trace-section">
+          <div class="section-title"><div><p class="eyebrow">追踪</p><h2>事件流</h2></div></div>
+          <div id="event-log" class="event-log"></div>
+        </section>
+      </aside>
+    </main>
+
+    <div id="activity-detail-modal" class="activity-detail-modal hidden" aria-hidden="true">
+      <div class="activity-detail-backdrop" data-close-activity-detail></div>
+      <section class="activity-detail-card" role="dialog" aria-modal="true" aria-labelledby="activity-detail-title">
+        <header>
+          <div>
+            <p class="eyebrow">运行详情</p>
+            <h2 id="activity-detail-title">事件详情</h2>
+          </div>
+          <button id="close-activity-detail" class="mini-button" type="button">关闭</button>
+        </header>
+        <pre id="activity-detail-content"></pre>
+      </section>
+    </div>
+
+    <script src="/app.js?v=20260804-tight-sidebar-lists" defer></script>
+  </body>
+</html>

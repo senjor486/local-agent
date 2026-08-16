@@ -1,0 +1,1001 @@
+"""
+Team Agent 节点 - 团队路由，角色分派
+
+基于 fast_agent/nodes.py 扩展，增加团队解析和多角色子代理。
+"""
+
+import time
+import uuid
+from typing import Any, Dict
+
+from deepagents import create_deep_agent
+from deepagents.middleware.subagents import CompiledSubAgent, SubAgent
+from langchain_core.runnables import RunnableConfig
+
+from src.agents.core.base import get_presenter
+from src.agents.core.node_utils import (
+    build_nested_graph_configurable,
+    build_attachment_prompt_section,
+    build_human_message,
+    emit_token_usage,
+    has_image_attachments,
+    inline_image_attachments_as_data_urls,
+    isolated_nested_graph_run,
+    resolve_fallback_model,
+    resolve_model_image_url_to_base64,
+    resolve_model_supports_vision,
+)
+from src.agents.core.persona import build_persona_prompt_sections
+from src.agents.core.subagent_prompts import (
+    MAIN_AGENT_PROMPT_SECTIONS,
+    SUBAGENT_PROMPT,
+    build_role_subagent_section,
+    get_memory_guide,
+)
+from src.agents.core.thinking import build_thinking_config
+from src.agents.fast_agent.prompt import FAST_SYSTEM_PROMPT
+from src.agents.search_agent.prompt import (
+    DEFAULT_SYSTEM_PROMPT as SEARCH_DEFAULT_SYSTEM_PROMPT,
+)
+from src.agents.search_agent.prompt import (
+    SANDBOX_RUNTIME_SECTION as SEARCH_SANDBOX_RUNTIME_SECTION,
+)
+from src.agents.search_agent.prompt import (
+    SANDBOX_SYSTEM_PROMPT as SEARCH_SANDBOX_SYSTEM_PROMPT,
+)
+from src.agents.team_agent.context import TeamAgentContext
+from src.agents.team_agent.prompt import (
+    build_team_member_subagent_type,
+    build_team_router_system_prompt,
+    build_team_subagent_avatars,
+    build_team_subagent_display_names,
+    summarize_role_system_prompt,
+)
+from src.infra.agent import AgentEventProcessor
+from src.infra.agent.middleware import (
+    EnvVarPromptMiddleware,
+    ImageUrlToBase64Middleware,
+    PromptCachingMiddleware,
+    SemanticToolResultMiddleware,
+    SandboxMCPMiddleware,
+    SectionPromptMiddleware,
+    ToolResultBinaryMiddleware,
+    create_retry_middleware,
+)
+from src.infra.agent.middleware_subagent import SubagentActivityMiddleware
+from src.infra.backend import (
+    create_persistent_backend_factory,
+    create_sandbox_backend_factory,
+)
+from src.infra.goal import (
+    build_goal_input,
+    build_goal_prompt_section,
+    create_goal_rubric_middleware,
+)
+from src.infra.llm.client import LLMClient
+from src.infra.logging import get_logger
+from src.infra.sandbox.session_manager import get_session_sandbox_manager
+from src.infra.skill.loader import build_skills_prompt
+from src.infra.storage.checkpoint import get_async_checkpointer
+from src.infra.storage.mongodb_store import acreate_store
+from src.kernel.config import settings
+from src.kernel.schemas.model import ModelConfig
+
+logger = get_logger(__name__)
+
+
+# ============================================================================
+# 节点函数
+# ============================================================================
+
+
+def build_no_team_fallback_system_prompt(*, sandbox_active: bool) -> str:
+    """Choose the single-agent fallback prompt when no explicit team is selected."""
+    if sandbox_active:
+        return SEARCH_SANDBOX_SYSTEM_PROMPT
+    return FAST_SYSTEM_PROMPT
+
+
+def _disabled_default_team_for_request(user_input: str):
+    """Disabled legacy fallback; teams must come from persisted team configuration."""
+    raise RuntimeError("default_team_disabled")
+    """
+    del user_input
+    members = [
+        SimpleNamespace(
+            member_id="planner",
+            role_name="策划统筹",
+            role_instructions="拆解用户目标，定义交付物、数量、风格、约束和验收标准。",
+            persona_preset_id=None,
+            agent_id="search",
+            model_id=None,
+            role_avatar=None,
+        ),
+        SimpleNamespace(
+            member_id="visual-designer",
+            role_name="视觉设计",
+            role_instructions="负责画面风格、构图、版式、色彩、字体和电商转化表达。",
+            persona_preset_id=None,
+            agent_id="search",
+            model_id=None,
+            role_avatar=None,
+        ),
+        SimpleNamespace(
+            member_id="asset-builder",
+            role_name="素材执行",
+            role_instructions="负责生成图片、网页、文件和可交付资产，并使用 sandbox/reveal 工具完成交付。",
+            persona_preset_id=None,
+            agent_id="search",
+            model_id=None,
+            role_avatar=None,
+        ),
+        SimpleNamespace(
+            member_id="qa-delivery",
+            role_name="质检交付",
+            role_instructions="检查数量、规格、视觉一致性、路径可访问性和最终交付说明。",
+            persona_preset_id=None,
+            agent_id="search",
+            model_id=None,
+            role_avatar=None,
+        ),
+    ]
+    return SimpleNamespace(
+        name="默认协作团队",
+        team_instructions=(
+            "Use role subagents for substantive work. Do not complete multi-step deliverables "
+            "only in the router. First write todos, then dispatch concrete subtasks with the "
+            "`task` tool, collect handoff notes, verify outputs, and synthesize the final answer."
+        ),
+        active_members=members,
+        default_member_id="planner",
+    )
+
+
+    """
+
+
+async def resolve_runtime_team(
+    *,
+    team_id: str | None,
+    context: TeamAgentContext,
+    user_input: str,
+):
+    """Resolve an explicit team; no team means single-agent fallback."""
+    del user_input
+    if not context.user_id:
+        return None
+
+    if team_id:
+        try:
+            from src.infra.team.manager import get_team_manager
+
+            tm = get_team_manager()
+            team = await tm.resolve_team_for_runtime(team_id, owner_user_id=context.user_id)
+            if team:
+                logger.info(
+                    f"[TeamAgent] Resolved team '{team.name}' "
+                    f"with {len(team.active_members)} active members"
+                )
+                return team
+            logger.info("[TeamAgent] Team resolved to None (no active members or not found)")
+            raise ValueError("team_not_found_or_unavailable")
+        except Exception as e:
+            if isinstance(e, ValueError) and str(e) == "team_not_found_or_unavailable":
+                raise
+            logger.warning(f"[TeamAgent] Failed to resolve team: {e}")
+            raise ValueError("team_not_found_or_unavailable") from e
+
+    return None
+
+
+def _build_team_todos(team, user_input: str) -> list[dict[str, Any]]:
+    """Build a compact visible plan for the team router UI."""
+    del user_input
+    todos: list[dict[str, Any]] = [
+        {
+            "id": "team-plan",
+            "content": "分析需求并生成执行计划",
+            "activeForm": "分析需求并生成执行计划",
+            "status": "in_progress",
+        }
+    ]
+
+    for member in getattr(team, "active_members", []) or []:
+        role_name = member.role_name or member.member_id
+        todos.append(
+            {
+                "id": f"team-member-{member.member_id}",
+                "content": f"{role_name} 执行分配的子任务",
+                "activeForm": f"{role_name} 执行分配的子任务",
+                "status": "pending",
+            }
+        )
+
+    todos.append(
+        {
+            "id": "team-synthesis",
+            "content": "汇总各角色结果并输出最终答案",
+            "activeForm": "汇总各角色结果并输出最终答案",
+            "status": "pending",
+        }
+    )
+    return todos
+
+
+def _build_team_todos(team, user_input: str) -> list[dict[str, Any]]:
+    """Build a compact visible plan for the team router UI."""
+    del user_input
+    todos: list[dict[str, Any]] = [
+        {
+            "id": "team-plan",
+            "content": "分析需求并生成协作计划",
+            "activeForm": "分析需求并生成协作计划",
+            "status": "in_progress",
+        }
+    ]
+
+    for member in getattr(team, "active_members", []) or []:
+        role_name = member.role_name or member.member_id
+        todos.append(
+            {
+                "id": f"team-member-{member.member_id}",
+                "content": f"{role_name} 执行分配的子任务",
+                "activeForm": f"{role_name} 执行分配的子任务",
+                "status": "pending",
+            }
+        )
+
+    todos.append(
+        {
+            "id": "team-synthesis",
+            "content": "汇总各角色结果并输出最终答案",
+            "activeForm": "汇总各角色结果并输出最终答案",
+            "status": "pending",
+        }
+    )
+    return todos
+
+
+async def resolve_team_member_model_config(
+    member_model_id: str | None,
+    *,
+    user_id: str | None = None,
+) -> ModelConfig | None:
+    """Resolve and validate a team member model override for runtime use."""
+    if not member_model_id:
+        return None
+
+    from src.infra.agent.model_storage import get_model_storage
+
+    try:
+        model = await get_model_storage().get(member_model_id)
+    except Exception as e:
+        logger.warning("[TeamAgent] Failed to resolve member model %s: %s", member_model_id, e)
+        raise ValueError("team_member_model_unavailable") from e
+
+    if not model or not model.enabled:
+        raise ValueError("team_member_model_unavailable")
+
+    if user_id:
+        try:
+            from src.infra.agent.model_access import resolve_user_allowed_model_ids
+            from src.infra.user.storage import UserStorage
+            from src.kernel.schemas.user import TokenPayload
+
+            user = await UserStorage().get_by_id(user_id)
+            if not user:
+                raise ValueError("team_member_model_not_allowed")
+            allowed_model_ids = await resolve_user_allowed_model_ids(
+                TokenPayload(
+                    sub=user.id,
+                    username=user.username,
+                    roles=user.roles,
+                    permissions=user.permissions,
+                )
+            )
+            if allowed_model_ids is not None:
+                allowed = set(allowed_model_ids)
+                if model.id not in allowed and model.value not in allowed:
+                    raise ValueError("team_member_model_not_allowed")
+        except ValueError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "[TeamAgent] Failed to validate member model access %s: %s",
+                member_model_id,
+                e,
+            )
+            raise ValueError("team_member_model_unavailable") from e
+    return model
+
+
+def _safe_member_model_config_dict(model: ModelConfig) -> dict[str, Any]:
+    return model.model_copy(update={"api_key": None}).model_dump(mode="json")
+
+
+async def resolve_team_member_agent_id(
+    member_agent_id: str | None,
+    *,
+    user_id: str | None = None,
+) -> str | None:
+    """Resolve and validate a team member agent mode override for runtime use."""
+    if not member_agent_id:
+        return None
+
+    if member_agent_id == "team":
+        raise ValueError("team_member_agent_unavailable")
+
+    from src.agents.core.base import AgentFactory
+
+    registered_agent_ids = {agent["id"] for agent in AgentFactory.list_agents()}
+    if member_agent_id not in registered_agent_ids:
+        raise ValueError("team_member_agent_unavailable")
+
+    role_ids: list[str] = []
+    role_agent_map: dict[str, list[str] | None] = {}
+    try:
+        if user_id:
+            from src.infra.agent.config_storage import get_agent_config_storage
+            from src.infra.role.manager import get_role_manager
+            from src.infra.user.storage import UserStorage
+
+            user = await UserStorage().get_by_id(user_id)
+            if not user:
+                raise ValueError("team_member_agent_not_allowed")
+
+            storage = get_agent_config_storage()
+            role_manager = get_role_manager()
+            for role_name in user.roles or []:
+                role = await role_manager.get_role_by_name(role_name)
+                if not role:
+                    continue
+                role_ids.append(role.id)
+                role_agent_map[role.id] = await storage.get_role_agents(role.id)
+
+        allowed_agents = await AgentFactory.get_filtered_agents(
+            user_roles=role_ids,
+            role_agent_map=role_agent_map,
+        )
+        allowed_agent_ids = {agent["id"] for agent in allowed_agents}
+        if member_agent_id not in allowed_agent_ids:
+            raise ValueError("team_member_agent_not_allowed")
+    except ValueError:
+        raise
+    except Exception as e:
+        logger.warning(
+            "[TeamAgent] Failed to validate member agent access %s: %s",
+            member_agent_id,
+            e,
+        )
+        raise ValueError("team_member_agent_unavailable") from e
+
+    return member_agent_id
+
+
+def _build_member_agent_mode_sections(
+    agent_id: str | None,
+    *,
+    sandbox_active: bool,
+) -> list[str]:
+    """Return mode-specific prompt sections for a team member subagent."""
+    if not agent_id:
+        return []
+    if agent_id == "fast":
+        return [FAST_SYSTEM_PROMPT]
+    if agent_id == "search":
+        return [SEARCH_SANDBOX_SYSTEM_PROMPT if sandbox_active else SEARCH_DEFAULT_SYSTEM_PROMPT]
+    return []
+
+
+async def team_router_node(state: Dict[str, Any], config: RunnableConfig) -> Dict[str, Any]:
+    """
+    Team Router 主节点 - 团队路由，角色分派
+
+    特点：
+    - 解析团队配置，按角色构建子代理
+    - 使用 SectionPromptMiddleware 为每个角色注入角色、技能、记忆和运行时提示
+    - 无团队时回退到单代理模式
+    """
+    start_time = time.time()
+
+    presenter = get_presenter(config)
+    configurable = config.get("configurable", {})
+    context: TeamAgentContext = configurable.get("context", TeamAgentContext())
+
+    # 获取 agent_options
+    agent_options = configurable.get("agent_options") or {}
+    selected_model = agent_options.get("model")
+    model_id = agent_options.get("model_id")
+    resolved_model_config = agent_options.get("_resolved_model_config")
+    thinking_config = build_thinking_config(agent_options)
+
+    # 获取附件
+    attachments = state.get("attachments", [])
+
+    # 创建 LLM
+    llm_start = time.time()
+    llm = await LLMClient.get_model(
+        model=selected_model,
+        model_id=model_id,
+        model_config=resolved_model_config,
+        thinking=thinking_config,
+    )
+    llm_init_time = time.time() - llm_start
+    logger.debug(f"[TeamAgent] LLM init: {llm_init_time * 1000:.3f}ms")
+
+    # 查询 fallback_model 配置
+    fallback_model_value = agent_options.get("_resolved_fallback_model")
+    if "_resolved_fallback_model" not in agent_options:
+        fallback_model_value = await resolve_fallback_model(
+            model_id, selected_model, log_prefix="[TeamAgent]"
+        )
+    supports_vision = agent_options.get("_resolved_supports_vision")
+    if supports_vision is None:
+        supports_vision = await resolve_model_supports_vision(
+            model_id, selected_model, log_prefix="[TeamAgent]", user_id=context.user_id
+        )
+    supports_vision = bool(supports_vision)
+    image_url_to_base64 = agent_options.get("_resolved_image_url_to_base64")
+    if image_url_to_base64 is None:
+        image_url_to_base64 = await resolve_model_image_url_to_base64(
+            model_id, selected_model, log_prefix="[TeamAgent]", user_id=context.user_id
+        )
+    image_url_to_base64 = bool(image_url_to_base64)
+    if has_image_attachments(attachments):
+        supports_vision = True
+        image_url_to_base64 = True
+    attachment_prompt_section = build_attachment_prompt_section(attachments)
+
+    # 多租户隔离
+    tenant_id = context.user_id or "default"
+    assistant_id = f"assistant-{tenant_id}"
+
+    # ── 团队解析 ──
+    user_input = state.get("input", "")
+    team = await resolve_runtime_team(
+        team_id=configurable.get("team_id"),
+        context=context,
+        user_input=user_input,
+    )
+
+
+    # ── 系统提示 ──
+    # In explicit team mode the main agent is only the router/synthesizer.
+    # Role persona and skills are injected into the matching member subagents.
+    persona_sections = (
+        [] if team else build_persona_prompt_sections(configurable.get("persona_system_prompt"))
+    )
+
+    skills_prompt = ""
+    if settings.ENABLE_SKILLS and context.skills:
+        try:
+            skills_start = time.time()
+            skills_prompt = await build_skills_prompt(context.skills)
+            skills_init_time = time.time() - skills_start
+            logger.debug(f"[TeamAgent] Skills prompt init: {skills_init_time * 1000:.3f}ms")
+        except Exception as e:
+            logger.warning(f"Failed to build skills prompt: {e}")
+    router_skills_prompt = "" if team else skills_prompt
+
+    memory_guide = get_memory_guide() if settings.ENABLE_MEMORY else ""
+    role_system_prompts: dict[str, str] = {}
+    role_skill_prompts: dict[str, str] = {}
+    role_summaries: dict[str, str] = {}
+
+    if team and team.active_members:
+        try:
+            from src.infra.persona_preset.manager import get_persona_preset_manager
+
+            preset_mgr = get_persona_preset_manager()
+            for member in team.active_members:
+                persona_preset_id = getattr(member, "persona_preset_id", None)
+                if persona_preset_id:
+                    preset_snapshot = await preset_mgr.use_preset(
+                        persona_preset_id,
+                        user_id=context.user_id or "default",
+                        is_admin=False,
+                    )
+                    role_system_prompt = preset_snapshot.system_prompt
+                    role_skill_names = set(getattr(preset_snapshot, "skill_names", []) or [])
+                else:
+                    role_system_prompt = (
+                        f"You are {member.role_name or member.member_id}. "
+                        f"{getattr(member, 'role_instructions', '') or 'Complete the assigned team subtask carefully.'}"
+                    )
+                    role_skill_names = set()
+                role_system_prompts[member.member_id] = role_system_prompt
+                if role_skill_names:
+                    role_skills = [
+                        skill for skill in context.skills if skill.get("name") in role_skill_names
+                    ]
+                    role_skill_prompts[member.member_id] = await build_skills_prompt(role_skills)
+                else:
+                    role_skill_prompts[member.member_id] = skills_prompt
+                summary = summarize_role_system_prompt(role_system_prompt)
+                if summary:
+                    role_summaries[member.member_id] = summary
+        except Exception as e:
+            logger.warning(f"[TeamAgent] Failed to resolve team member preset prompts: {e}")
+            raise ValueError("team_member_preset_unavailable") from e
+
+    if team:
+        default_role = "general-purpose"
+        if team.default_member_id:
+            default_member = next(
+                (m for m in team.active_members if m.member_id == team.default_member_id),
+                team.active_members[0] if team.active_members else None,
+            )
+            default_role = (
+                build_team_member_subagent_type(default_member)
+                if default_member
+                else "general-purpose"
+            )
+        else:
+            default_role = (
+                build_team_member_subagent_type(team.active_members[0])
+                if team.active_members
+                else "general-purpose"
+            )
+        system_prompt = build_team_router_system_prompt(
+            team,
+            default_role=default_role,
+            role_summaries=role_summaries,
+        )
+    else:
+        system_prompt = FAST_SYSTEM_PROMPT
+    runtime_enabled_skills = None if team else configurable.get("enabled_skills")
+
+    # 创建 backend
+    backend_start = time.time()
+    sandbox_backend = None
+    sandbox_work_dir = None
+
+    if not settings.ENABLE_SANDBOX:
+        backend_factory = create_persistent_backend_factory(
+            assistant_id=assistant_id, user_id=context.user_id
+        )
+        logger.info(
+            f"[TeamAgent] Sandbox disabled, using PersistentBackend for assistant: {assistant_id}"
+        )
+    else:
+        if not context.user_id:
+            raise ValueError("Sandbox requires authenticated user (user_id is required)")
+
+        sandbox_manager = get_session_sandbox_manager()
+        try:
+            await presenter.emit_sandbox_starting()
+        except Exception as e:
+            logger.warning(f"Failed to emit sandbox:starting event: {e}")
+
+        try:
+            sandbox_backend, sandbox_work_dir = await sandbox_manager.get_or_create(
+                session_id=state.get("session_id", str(uuid.uuid4())),
+                user_id=context.user_id,
+            )
+            try:
+                sandbox_id = getattr(sandbox_backend.default, "id", "unknown")
+                await presenter.emit_sandbox_ready(
+                    sandbox_id=sandbox_id,
+                    work_dir=sandbox_work_dir,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to emit sandbox:ready event: {e}")
+
+            backend_factory = create_sandbox_backend_factory(
+                sandbox_backend.default,
+                assistant_id,
+                user_id=context.user_id,
+            )
+            if team:
+                system_prompt = f"{SEARCH_SANDBOX_SYSTEM_PROMPT}\n\n{system_prompt}"
+            else:
+                system_prompt = build_no_team_fallback_system_prompt(sandbox_active=True)
+            logger.info(
+                f"[TeamAgent] Sandbox enabled, using sandbox backend for assistant: {assistant_id}"
+            )
+        except Exception as e:
+            try:
+                await presenter.emit_sandbox_error(f"沙箱初始化失败: {str(e)}")
+            except Exception as emit_err:
+                logger.warning(f"Failed to emit sandbox:error event: {emit_err}")
+            raise
+
+    backend = backend_factory(None) if callable(backend_factory) else backend_factory
+    backend_init_time = time.time() - backend_start
+    logger.debug(f"[TeamAgent] Backend init: {backend_init_time * 1000:.3f}ms")
+
+    # 创建 store
+    store = await acreate_store()
+
+    # 过滤工具（懒加载 MCP 工具）
+    filtered_tools = None
+    if settings.ENABLE_MCP:
+        await context.get_tools()
+        filtered_tools = context.filter_tools() or None
+
+        if context.deferred_manager is not None and filtered_tools is not None:
+            from src.infra.tool.tool_search_tool import ToolSearchTool
+
+            search_tool = ToolSearchTool(
+                manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+            filtered_tools.append(search_tool)
+
+    # 创建内层 graph (deep agent)
+    checkpointer_start = time.time()
+    inner_checkpointer = await get_async_checkpointer(thread_id=state.get("session_id"))
+    checkpointer_init_time = time.time() - checkpointer_start
+    logger.debug(f"[TeamAgent] Checkpointer init: {checkpointer_init_time * 1000:.3f}ms")
+
+    graph_compile_start = time.time()
+
+    # ── 子代理配置 ──
+    subagent_base_url = configurable.get("base_url", "")
+
+    def _build_subagent_middleware(
+        subagent_type: str = "general-purpose",
+        prompt_sections: list[str] | None = None,
+        fallback_model: str | None = fallback_model_value,
+        should_convert_image_url_to_base64: bool = image_url_to_base64,
+    ) -> list:
+        """Build the middleware stack for a single subagent."""
+        mw = [
+            *create_retry_middleware(fallback_model=fallback_model, thinking=thinking_config),
+            ToolResultBinaryMiddleware(base_url=subagent_base_url),
+            SemanticToolResultMiddleware(),
+            SubagentActivityMiddleware(backend=backend),
+        ]
+        if should_convert_image_url_to_base64:
+            mw.append(ImageUrlToBase64Middleware())
+        if prompt_sections:
+            mw.append(SectionPromptMiddleware(sections=prompt_sections))
+        if sandbox_backend:
+            mw.append(EnvVarPromptMiddleware(user_id=context.user_id or "default"))
+        if context.deferred_manager is not None:
+            from src.infra.agent.middleware import ToolSearchMiddleware
+
+            subagent_deferred_manager = context.deferred_manager.fork_for_scope(
+                f"subagent:{subagent_type}"
+            )
+            mw.append(
+                ToolSearchMiddleware(
+                    deferred_manager=subagent_deferred_manager,
+                    search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+                )
+            )
+        mw.append(PromptCachingMiddleware())
+        return mw
+
+    custom_subagents: list[SubAgent | CompiledSubAgent] = []
+    subagent_display_names: dict[str, str] = {}
+    subagent_avatars: dict[str, str] = {}
+    subagent_runtime_section = (
+        SEARCH_SANDBOX_RUNTIME_SECTION.format(work_dir=sandbox_work_dir)
+        if sandbox_backend and sandbox_work_dir
+        else None
+    )
+
+    if team and team.active_members:
+        # ── 多角色子代理 ──
+        try:
+            subagent_display_names = build_team_subagent_display_names(team)
+            subagent_avatars = build_team_subagent_avatars(team)
+
+            for member in team.active_members:
+                subagent_type = build_team_member_subagent_type(member)
+                role_name = member.role_name or subagent_type
+                try:
+                    member_agent_id = await resolve_team_member_agent_id(
+                        member.agent_id,
+                        user_id=context.user_id,
+                    )
+                except ValueError as e:
+                    if str(e) not in {
+                        "team_member_agent_unavailable",
+                        "team_member_agent_not_allowed",
+                    }:
+                        raise
+                    member_agent_id = None
+                    logger.warning(
+                        "[TeamAgent] Ignoring unavailable member agent override: "
+                        "type=%s role=%s agent_id=%s error=%s",
+                        subagent_type,
+                        role_name,
+                        member.agent_id,
+                        e,
+                    )
+                member_model_config = await resolve_team_member_model_config(
+                    member.model_id,
+                    user_id=context.user_id,
+                )
+                member_model = None
+                member_fallback_model = fallback_model_value
+                member_image_url_to_base64 = image_url_to_base64
+                if member_model_config is not None:
+                    member_model = await LLMClient.get_model(
+                        model=member_model_config.value,
+                        model_id=member_model_config.id,
+                        model_config=_safe_member_model_config_dict(member_model_config),
+                        thinking=thinking_config,
+                    )
+                    member_fallback_model = await resolve_fallback_model(
+                        member_model_config.id,
+                        member_model_config.value,
+                        log_prefix=f"[TeamAgent:{subagent_type}]",
+                    )
+                    member_image_url_to_base64 = bool(
+                        getattr(member_model_config.profile, "image_url_to_base64", False)
+                        if member_model_config.profile
+                        else False
+                    )
+                    logger.info(
+                        "[TeamAgent] Role subagent model override: type=%s role=%s model_id=%s model=%s",
+                        subagent_type,
+                        role_name,
+                        member_model_config.id,
+                        member_model_config.value,
+                    )
+                role_section = build_role_subagent_section(
+                    role_name=role_name,
+                    role_system_prompt=role_system_prompts[member.member_id],
+                    team_name=team.name,
+                    team_instructions=team.team_instructions or None,
+                    role_instructions=member.role_instructions or None,
+                )
+                role_prompt_sections = [
+                    s
+                    for s in (
+                        *_build_member_agent_mode_sections(
+                            member_agent_id,
+                            sandbox_active=bool(sandbox_backend),
+                        ),
+                        role_section,
+                        role_skill_prompts.get(member.member_id, skills_prompt),
+                        memory_guide,
+                        attachment_prompt_section,
+                        subagent_runtime_section,
+                    )
+                    if s
+                ]
+                logger.info(
+                    "[TeamAgent] Role subagent prompt built: type=%s role=%s "
+                    "section_chars=%d has_role_prompt=%s has_role_instructions=%s "
+                    "has_skills=%s",
+                    subagent_type,
+                    role_name,
+                    sum(len(s) for s in role_prompt_sections),
+                    bool(role_system_prompts[member.member_id].strip())
+                    and role_system_prompts[member.member_id].strip() in role_section,
+                    bool((member.role_instructions or "").strip())
+                    and (member.role_instructions or "").strip() in role_section,
+                    any("## Skills System" in s for s in role_prompt_sections),
+                )
+                if member_agent_id:
+                    logger.info(
+                        "[TeamAgent] Role subagent agent mode override: type=%s role=%s agent_id=%s",
+                        subagent_type,
+                        role_name,
+                        member_agent_id,
+                    )
+
+                subagent_config: SubAgent = {
+                    "name": subagent_type,
+                    "description": (
+                        f"Team member '{role_name}' "
+                        f"(member_id: {member.member_id}). "
+                        f"Dispatch tasks matching this role's expertise."
+                        + (f" {member.role_instructions}" if member.role_instructions else "")
+                    ),
+                    "system_prompt": SUBAGENT_PROMPT,
+                    "middleware": _build_subagent_middleware(
+                        subagent_type,
+                        prompt_sections=role_prompt_sections,
+                        fallback_model=member_fallback_model,
+                        should_convert_image_url_to_base64=member_image_url_to_base64,
+                    ),
+                }
+                if member_model is not None:
+                    subagent_config["model"] = member_model
+                custom_subagents.append(subagent_config)
+
+            logger.info(
+                f"[TeamAgent] Built {len(custom_subagents)} role subagents for team '{team.name}'"
+            )
+        except ValueError as e:
+            if str(e) in {
+                "team_member_agent_unavailable",
+                "team_member_agent_not_allowed",
+                "team_member_model_unavailable",
+                "team_member_model_not_allowed",
+            }:
+                raise
+            logger.error(f"[TeamAgent] Failed to build team subagents: {e}")
+            raise ValueError("team_subagents_unavailable") from e
+        except Exception as e:
+            logger.error(f"[TeamAgent] Failed to build team subagents: {e}")
+            raise ValueError("team_subagents_unavailable") from e
+
+    # Fallback: single general-purpose subagent
+    if not custom_subagents:
+        subagent_prompt_sections = [
+            s
+            for s in (
+                *persona_sections,
+                skills_prompt,
+                memory_guide,
+                attachment_prompt_section,
+                subagent_runtime_section,
+            )
+            if s
+        ]
+        custom_subagents = [
+            {
+                "name": "general-purpose",
+                "description": "General-purpose agent for researching complex questions, searching for files and content, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you. This agent has access to all tools as the main agent.",
+                "system_prompt": SUBAGENT_PROMPT,
+                "middleware": _build_subagent_middleware(
+                    prompt_sections=subagent_prompt_sections,
+                ),
+            }
+        ]
+
+    # ── 主代理中间件栈 ──
+    user_middleware = create_retry_middleware(
+        fallback_model=fallback_model_value, thinking=thinking_config
+    )
+    user_middleware.append(ToolResultBinaryMiddleware(base_url=subagent_base_url))
+    user_middleware.append(SemanticToolResultMiddleware())
+    if image_url_to_base64:
+        user_middleware.append(ImageUrlToBase64Middleware())
+    _prompt_sections = [
+        s
+        for s in (
+            *MAIN_AGENT_PROMPT_SECTIONS,
+            *persona_sections,
+            router_skills_prompt,
+            memory_guide,
+            attachment_prompt_section,
+        )
+        if s
+    ]
+    if sandbox_backend and sandbox_work_dir:
+        _prompt_sections.append(SEARCH_SANDBOX_RUNTIME_SECTION.format(work_dir=sandbox_work_dir))
+    active_goal = configurable.get("active_goal")
+    goal_section = build_goal_prompt_section(active_goal)
+    if goal_section:
+        _prompt_sections.append(goal_section)
+    if _prompt_sections:
+        user_middleware.append(SectionPromptMiddleware(sections=_prompt_sections))
+    if sandbox_backend:
+        user_middleware.append(
+            SandboxMCPMiddleware(backend=sandbox_backend, user_id=context.user_id or "default")
+        )
+        user_middleware.append(EnvVarPromptMiddleware(user_id=context.user_id or "default"))
+    if settings.ENABLE_MEMORY and settings.NATIVE_MEMORY_INDEX_ENABLED and context.user_id:
+        from src.infra.agent.middleware import MemoryIndexMiddleware
+
+        user_middleware.append(MemoryIndexMiddleware(user_id=context.user_id))
+
+    if context.deferred_manager is not None:
+        from src.infra.agent.middleware import ToolSearchMiddleware
+
+        user_middleware.append(
+            ToolSearchMiddleware(
+                deferred_manager=context.deferred_manager,
+                search_limit=settings.DEFERRED_TOOL_SEARCH_LIMIT,
+            )
+        )
+
+    rubric_middleware = create_goal_rubric_middleware(model=llm, goal=active_goal)
+    if rubric_middleware is not None:
+        user_middleware.append(rubric_middleware)
+
+    user_middleware.append(PromptCachingMiddleware())
+
+    inner_graph = create_deep_agent(
+        model=llm,
+        system_prompt=system_prompt,
+        backend=backend,
+        tools=filtered_tools,
+        checkpointer=inner_checkpointer,
+        store=store,
+        skills=None,
+        subagents=custom_subagents,
+        middleware=user_middleware,
+    ).with_config({"recursion_limit": settings.SESSION_MAX_RUNS_PER_SESSION})
+    graph_compile_time = time.time() - graph_compile_start
+    logger.debug(f"[TeamAgent] Graph compile: {graph_compile_time * 1000:.3f}ms")
+
+    inner_config: RunnableConfig = {
+        "configurable": build_nested_graph_configurable(
+            thread_id=state.get("session_id", str(uuid.uuid4())),
+            checkpointer=inner_checkpointer,
+            backend=backend,
+            context=context,
+            disabled_skills=configurable.get("disabled_skills"),
+            enabled_skills=runtime_enabled_skills,
+            base_url=configurable.get("base_url", ""),
+            trace_id=getattr(presenter, "trace_id", None),
+            presenter=presenter,
+        ),
+        "recursion_limit": config.get("recursion_limit", settings.SESSION_MAX_RUNS_PER_SESSION),
+    }
+
+    # 构建传入的新消息（包含附件）
+    if supports_vision:
+        attachments = await inline_image_attachments_as_data_urls(
+            attachments,
+            base_url=configurable.get("base_url", ""),
+            force_data_url=image_url_to_base64,
+        )
+    new_message = build_human_message(user_input, attachments, supports_vision=supports_vision)
+
+    # 创建事件处理器
+    logger.info("[TeamAgent] Creating AgentEventProcessor")
+    event_processor = AgentEventProcessor(
+        presenter,
+        base_url=configurable.get("base_url", ""),
+        subagent_display_names=subagent_display_names,
+        subagent_avatars=subagent_avatars,
+    )
+
+    if user_input and settings.ENABLE_RECOMMEND_QUESTIONS:
+        from src.agents.core.recommendations import schedule_recommend_questions_from_state
+
+        schedule_recommend_questions_from_state(
+            presenter,
+            user_input,
+            inner_graph,
+            inner_config,
+        )
+
+    logger.info("[TeamAgent] Starting astream_events")
+    try:
+        async with isolated_nested_graph_run():
+            async for event in inner_graph.astream_events(  # type: ignore[call-overload]
+                build_goal_input(new_message, active_goal, rubric_middleware=rubric_middleware),
+                inner_config,
+                version="v2",
+            ):
+                await event_processor.process_event(event)
+    finally:
+        await event_processor.flush()
+        await emit_token_usage(
+            event_processor,
+            presenter,
+            start_time,
+            model_id=model_id,
+            model=selected_model,
+        )
+    logger.info("[TeamAgent] astream_events completed")
+
+    if settings.ENABLE_MEMORY and context.user_id:
+        from src.infra.memory.tools import schedule_auto_memory_capture
+
+        schedule_auto_memory_capture(context.user_id, user_input)
+
+    session_id = state.get("session_id")
+    if (
+        context.deferred_manager is not None
+        and session_id
+        and context.deferred_manager.discovered_count > 0
+    ):
+        try:
+            from src.infra.tool.deferred_manager import persist_discovered_tools
+
+            await persist_discovered_tools(
+                session_id,
+                context.deferred_manager.discovered_names,
+            )
+        except Exception:
+            pass
+
+    output_text = event_processor.output_text
+    event_processor.clear()
+
+    return {
+        "output": output_text,
+        # 历史消息由内层 checkpointer 持久化；推荐问题启动时直接读取已有 state。
+        "messages": [],
+    }

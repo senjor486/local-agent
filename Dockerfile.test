@@ -1,0 +1,7 @@
+FROM localagent-localagent:latest
+
+# Keep test-only tooling outside the production runtime image.
+RUN uv pip install --python /app/.venv/bin/python "pytest>=8.3.0" "pytest-asyncio>=0.24.0"
+
+ENV PYTHONPATH=/app
+CMD ["/app/.venv/bin/python", "-m", "pytest", "-q", "tests"]

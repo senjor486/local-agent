@@ -1,0 +1,11 @@
+.venv
+.venv_broken*
+__pycache__
+*.pyc
+data
+uploads
+workspace
+.git
+.agents
+.codex
+node_modules

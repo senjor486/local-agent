@@ -1,0 +1,565 @@
+"""
+Agent 节点共享工具函数
+
+从 search_agent/nodes.py 和 fast_agent/nodes.py 中提取的公共逻辑。
+"""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+from tempfile import SpooledTemporaryFile
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit
+
+from langchain_core.messages import HumanMessage
+from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
+
+from src.infra.agent import AgentEventProcessor
+from src.infra.async_utils import run_blocking_io
+from src.infra.logging import get_logger
+
+logger = get_logger(__name__)
+IMAGE_DATA_URL_INLINE_MAX_BYTES = 2 * 1024 * 1024
+IMAGE_DATA_URL_SPOOL_MAX_MEMORY_BYTES = 256 * 1024
+IMAGE_DATA_URL_ENCODE_CHUNK_BYTES = 192 * 1024
+
+
+def build_nested_graph_configurable(
+    *,
+    thread_id: str,
+    checkpointer: Any,
+    **values: Any,
+) -> dict[str, Any]:
+    """Build config for a graph invoked manually inside another LangGraph node."""
+    return {
+        "thread_id": thread_id,
+        CONFIG_KEY_CHECKPOINTER: checkpointer,
+        "checkpoint_ns": "",
+        **values,
+    }
+
+
+@asynccontextmanager
+async def isolated_nested_graph_run() -> AsyncIterator[None]:
+    """Run a manually nested graph without inheriting the parent graph task config."""
+    token = var_child_runnable_config.set(None)
+    try:
+        yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+async def resolve_fallback_model(
+    model_id: str | None,
+    selected_model: str | None,
+    *,
+    log_prefix: str = "",
+) -> str | None:
+    """从 DB 解析 fallback_model ID 到实际的 model value。
+
+    Args:
+        model_id: 当前模型的 DB ID（优先）
+        selected_model: 当前模型的 value 字符串（备选）
+        log_prefix: 日志前缀，如 "[FastAgent]" 或 "[Agent]"
+
+    Returns:
+        fallback model 的 value 字符串，或 None（无 fallback / 查询失败）
+    """
+    from src.infra.agent.model_storage import get_model_storage
+
+    storage = get_model_storage()
+    db_model = None
+
+    try:
+        if model_id:
+            db_model = await storage.get(model_id)
+        elif selected_model:
+            db_model = await storage.get_by_value(selected_model)
+    except Exception as e:
+        logger.warning("%s Failed to lookup model config: %s", log_prefix, e)
+        return None
+
+    if not db_model or not db_model.fallback_model:
+        return None
+
+    try:
+        fallback_db = await storage.get(db_model.fallback_model)
+    except Exception as e:
+        logger.warning("%s Failed to lookup fallback model: %s", log_prefix, e)
+        return None
+
+    if fallback_db:
+        logger.info(
+            "%s Fallback model: %s (%s)",
+            log_prefix,
+            fallback_db.label,
+            fallback_db.value,
+        )
+        return fallback_db.value
+
+    return None
+
+
+async def resolve_model_supports_vision(
+    model_id: str | None,
+    selected_model: str | None,
+    *,
+    log_prefix: str = "",
+    user_id: str | None = None,
+) -> bool:
+    """Resolve whether the selected model is configured for image input."""
+    if user_id:
+        try:
+            from src.infra.user_settings import get_user_settings_service
+
+            profile = get_user_settings_service().get(user_id).active_llm_profile()
+            if profile and str(profile.get("model") or "").strip() == str(selected_model or "").strip():
+                if "supports_vision" in profile:
+                    return bool(profile.get("supports_vision"))
+        except Exception as e:
+            logger.warning("%s Failed to lookup user LLM vision capability: %s", log_prefix, e)
+
+    if not model_id and not selected_model:
+        return False
+
+    from src.infra.agent.model_storage import get_model_storage
+
+    storage = get_model_storage()
+    db_model = None
+
+    try:
+        if model_id:
+            db_model = await storage.get(model_id)
+        elif selected_model:
+            db_model = await storage.get_by_value(selected_model)
+    except Exception as e:
+        logger.warning("%s Failed to lookup model vision capability: %s", log_prefix, e)
+
+    if db_model and getattr(db_model, "profile", None):
+        return bool(getattr(db_model.profile, "supports_vision", False))
+
+    try:
+        from src.infra.user_settings import _infer_supports_vision
+
+        return _infer_supports_vision(selected_model or "")
+    except Exception:
+        return False
+
+
+async def resolve_model_image_url_to_base64(
+    model_id: str | None,
+    selected_model: str | None,
+    *,
+    log_prefix: str = "",
+    user_id: str | None = None,
+) -> bool:
+    """Resolve whether image_url blocks should be converted to base64 data URLs."""
+    if user_id:
+        try:
+            from src.infra.user_settings import get_user_settings_service
+
+            profile = get_user_settings_service().get(user_id).active_llm_profile()
+            if profile and str(profile.get("model") or "").strip() == str(selected_model or "").strip():
+                if "image_url_to_base64" in profile:
+                    return bool(profile.get("image_url_to_base64"))
+        except Exception as e:
+            logger.warning("%s Failed to lookup user LLM image-url conversion config: %s", log_prefix, e)
+
+    if not model_id and not selected_model:
+        return False
+
+    from src.infra.agent.model_storage import get_model_storage
+
+    storage = get_model_storage()
+    db_model = None
+    try:
+        if model_id:
+            db_model = await storage.get(model_id)
+        elif selected_model:
+            db_model = await storage.get_by_value(selected_model)
+    except Exception as e:
+        logger.warning("%s Failed to lookup model image-url conversion config: %s", log_prefix, e)
+
+    if db_model and getattr(db_model, "profile", None):
+        return bool(getattr(db_model.profile, "image_url_to_base64", False))
+    return False
+
+
+def _is_image_attachment(attachment: dict) -> bool:
+    file_type = str(attachment.get("type", "")).lower()
+    mime_type = str(attachment.get("mime_type") or attachment.get("mimeType") or "").lower()
+    return file_type == "image" or mime_type.startswith("image/")
+
+
+def has_image_attachments(attachments: list[dict] | None) -> bool:
+    return any(_is_image_attachment(attachment) for attachment in attachments or [])
+
+
+def _attachment_url_from_key(key: object, base_url: str) -> str:
+    clean_base_url = base_url.rstrip("/")
+    quoted_key = quote(str(key).lstrip("/"), safe="/")
+    return f"{clean_base_url}/api/upload/file/{quoted_key}"
+
+
+def _upload_key_from_image_url(url: str) -> str | None:
+    if url.startswith("data:"):
+        return None
+    parsed = urlsplit(url)
+    path = unquote(parsed.path or url)
+    marker = "/api/upload/file/"
+    if marker not in path:
+        return None
+    key = path.split(marker, 1)[1].lstrip("/")
+    return key or None
+
+
+_PRIVATE_NETWORKS = [
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+]
+_BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
+
+
+def _is_private_url(url: str) -> bool:
+    """Return True for private, loopback, link-local, or non-http URLs."""
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return True
+    hostname = parsed.hostname
+    if not hostname:
+        return True
+    if hostname.lower() in _BLOCKED_HOSTNAMES:
+        return True
+    try:
+        addr = ipaddress.ip_address(hostname)
+        return any(addr in network for network in _PRIVATE_NETWORKS)
+    except ValueError:
+        return False
+
+
+def _base64_encode_file(file) -> str:
+    parts: list[str] = []
+    while True:
+        chunk = file.read(IMAGE_DATA_URL_ENCODE_CHUNK_BYTES)
+        if not chunk:
+            break
+        parts.append(base64.b64encode(chunk).decode("ascii"))
+    return "".join(parts)
+
+
+async def _download_image_as_data_url(
+    storage,
+    key: object,
+    mime_type: str,
+    *,
+    max_bytes: int,
+) -> str | None:
+    with SpooledTemporaryFile(
+        max_size=IMAGE_DATA_URL_SPOOL_MAX_MEMORY_BYTES,
+        mode="w+b",
+    ) as spooled:
+        downloaded_size = await storage.download_to_file(str(key), spooled)
+        if isinstance(downloaded_size, int) and downloaded_size > max_bytes:
+            return None
+        await run_blocking_io(spooled.seek, 0)
+        encoded = await run_blocking_io(_base64_encode_file, spooled)
+    return f"data:{mime_type};base64,{encoded}"
+
+
+async def _download_image_url_as_data_url(
+    url: str,
+    mime_type: str,
+    *,
+    max_bytes: int,
+) -> str | None:
+    key = _upload_key_from_image_url(url)
+    if key:
+        from src.infra.storage.s3.service import get_or_init_storage
+
+        storage = await get_or_init_storage()
+        return await _download_image_as_data_url(storage, key, mime_type, max_bytes=max_bytes)
+
+    if _is_private_url(url):
+        logger.warning("Refusing to inline private/internal image URL: %s", url)
+        return None
+
+    try:
+        import httpx
+    except Exception:
+        logger.warning("Cannot inline remote image URL without httpx: %s", url)
+        return None
+
+    with SpooledTemporaryFile(max_size=IMAGE_DATA_URL_SPOOL_MAX_MEMORY_BYTES, mode="w+b") as spooled:
+        downloaded_size = 0
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip()
+                if content_type.startswith("image/"):
+                    mime_type = content_type
+                async for chunk in response.aiter_bytes():
+                    downloaded_size += len(chunk)
+                    if downloaded_size > max_bytes:
+                        return None
+                    await run_blocking_io(spooled.write, chunk)
+        await run_blocking_io(spooled.seek, 0)
+        encoded = await run_blocking_io(_base64_encode_file, spooled)
+    return f"data:{mime_type};base64,{encoded}"
+
+
+async def inline_image_attachments_as_data_urls(
+    attachments: list[dict] | None,
+    *,
+    base_url: str = "",
+    max_inline_bytes: int = IMAGE_DATA_URL_INLINE_MAX_BYTES,
+    force_data_url: bool = False,
+) -> list[dict]:
+    """Return image attachments with URLs preferred over in-memory data URLs."""
+    if not attachments:
+        return []
+
+    inlined: list[dict] = []
+    storage = None
+
+    for attachment in attachments:
+        if not _is_image_attachment(attachment):
+            inlined.append(attachment)
+            continue
+
+        if attachment.get("data_url"):
+            inlined.append(attachment)
+            continue
+
+        existing_url = attachment.get("url")
+        if existing_url and not force_data_url:
+            inlined.append(attachment)
+            continue
+
+        key = attachment.get("key")
+        mime_type = attachment.get("mime_type") or attachment.get("mimeType") or "image/jpeg"
+
+        if existing_url and force_data_url:
+            size = attachment.get("size")
+            if isinstance(size, int) and size > max_inline_bytes:
+                inlined.append(attachment)
+                continue
+            try:
+                data_url = await _download_image_url_as_data_url(
+                    str(existing_url),
+                    mime_type,
+                    max_bytes=max_inline_bytes,
+                )
+                if data_url is None:
+                    inlined.append(attachment)
+                    continue
+            except Exception as e:
+                logger.warning("Failed to inline image URL %s: %s", existing_url, e)
+                inlined.append(attachment)
+                continue
+            inlined.append(
+                {
+                    **attachment,
+                    "original_url": attachment.get("url") or attachment.get("original_url"),
+                    "data_url": data_url,
+                    "url": None,
+                }
+            )
+            continue
+
+        if not key:
+            inlined.append(attachment)
+            continue
+
+        if base_url and not force_data_url:
+            inlined.append(
+                {
+                    **attachment,
+                    "url": _attachment_url_from_key(key, base_url),
+                }
+            )
+            continue
+
+        size = attachment.get("size")
+        if isinstance(size, int) and size > max_inline_bytes:
+            inlined.append(attachment)
+            continue
+
+        try:
+            if storage is None:
+                from src.infra.storage.s3.service import get_or_init_storage
+
+                storage = await get_or_init_storage()
+            data_url = await _download_image_as_data_url(
+                storage,
+                key,
+                mime_type,
+                max_bytes=max_inline_bytes,
+            )
+            if data_url is None:
+                inlined.append(attachment)
+                continue
+        except Exception as e:
+            logger.warning("Failed to inline image attachment %s: %s", key, e)
+            inlined.append(attachment)
+            continue
+
+        inlined.append(
+            {
+                **attachment,
+                "original_url": attachment.get("url") or attachment.get("original_url"),
+                "data_url": data_url,
+                "url": None,
+            }
+        )
+
+    return inlined
+
+
+def _format_attachment_summary(text: str, attachments: list[dict]) -> str:
+    enhanced_text = text
+    if not attachments:
+        return enhanced_text
+
+    enhanced_text += "\n\n---\n**User Uploaded Attachments:**"
+
+    for attachment in attachments:
+        url = attachment.get("url") or attachment.get("original_url") or ""
+        key = attachment.get("key", "")
+        name = attachment.get("name", "未知文件")
+        file_type = attachment.get("type", "document")
+        mime_type = attachment.get("mime_type") or attachment.get("mimeType") or ""
+        size = attachment.get("size", 0)
+
+        if not url and not key:
+            continue
+
+        size_str = ""
+        if size:
+            if size < 1024:
+                size_str = f"{size} B"
+            elif size < 1024 * 1024:
+                size_str = f"{size / 1024:.1f} KB"
+            else:
+                size_str = f"{size / (1024 * 1024):.1f} MB"
+
+        enhanced_text += f"\n\n**[{name}]**"
+        enhanced_text += f"\n- 类型: {file_type}"
+        if mime_type:
+            enhanced_text += f" ({mime_type})"
+        if size_str:
+            enhanced_text += f"\n- 大小: {size_str}"
+        if url:
+            enhanced_text += f"\n- Link: {url}"
+        if key:
+            enhanced_text += f"\n- Storage key: {key}"
+
+    return enhanced_text
+
+
+def build_attachment_prompt_section(attachments: list[dict] | None) -> str:
+    image_attachments = [a for a in attachments or [] if _is_image_attachment(a)]
+    if not image_attachments:
+        return ""
+
+    lines = [
+        "### Uploaded Image Context",
+        "The latest user message includes image attachments. The main agent can see them as multimodal image inputs.",
+        "For multi-step work, inspect the image yourself first and carry concrete visual observations into the plan or any subagent `task` description.",
+        "Do not ask the user to upload the same image again unless the image is unreadable, missing, or the user asks for a different reference.",
+        "When delegating, include the relevant image facts, style notes, text seen in the image, and attachment references so the subagent does not lose context.",
+        "",
+        "Image attachments:",
+    ]
+    for index, attachment in enumerate(image_attachments, start=1):
+        name = attachment.get("name") or f"image-{index}"
+        mime_type = attachment.get("mime_type") or attachment.get("mimeType") or "image/*"
+        url = attachment.get("url") or attachment.get("original_url") or ""
+        key = attachment.get("key") or ""
+        ref = url or key or "inline image"
+        lines.append(f"- {index}. {name} ({mime_type}) ref: {ref}")
+    return "\n".join(lines)
+
+
+def build_human_message(
+    text: str,
+    attachments: list[dict] | None,
+    *,
+    supports_vision: bool = False,
+) -> HumanMessage:
+    """
+    构建 HumanMessage，将附件信息以文本形式附加到消息中
+
+    Args:
+        text: 用户输入的文本
+        attachments: 附件列表，每个附件包含:
+            - url: 文件访问链接
+            - type: 文件类型 (image/video/audio/document)
+            - name: 文件名
+            - mime_type: MIME 类型 (可选)
+            - size: 文件大小 (可选)
+
+    Returns:
+        HumanMessage: 包含文本和附件信息的消息
+    """
+    if not attachments:
+        return HumanMessage(content=text)
+
+    multimodal_images: list[dict] = []
+    text_summary_attachments: list[dict] = []
+
+    for attachment in attachments:
+        url = attachment.get("url")
+        data_url = attachment.get("data_url")
+        image_url = url or data_url
+        if supports_vision and _is_image_attachment(attachment) and image_url:
+            multimodal_images.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                }
+            )
+        text_summary_attachments.append(attachment)
+
+    enhanced_text = _format_attachment_summary(text, text_summary_attachments)
+    if not multimodal_images:
+        return HumanMessage(content=enhanced_text)
+
+    return HumanMessage(
+        content=[
+            {"type": "text", "text": enhanced_text},
+            *multimodal_images,
+        ]
+    )
+
+
+async def emit_token_usage(
+    event_processor: AgentEventProcessor,
+    presenter,
+    start_time: float,
+    *,
+    model_id: str | None = None,
+    model: str | None = None,
+) -> None:
+    """发送 token 使用统计事件"""
+    import time
+
+    duration = time.time() - start_time
+    try:
+        await event_processor.emit_token_usage(
+            duration=duration,
+            model_id=model_id,
+            model=model,
+        )
+    except Exception as e:
+        logger.warning(f"Failed to emit token:usage event: {e}")

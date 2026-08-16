@@ -1,0 +1,145 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: localagent-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mongodb:
+    image: mongo:8.0
+    container_name: localagent-mongodb
+    restart: unless-stopped
+    command: mongod --wiredTigerCacheSizeGB 0.5
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  localagent:
+    container_name: localagent-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-docker.m.daocloud.io/library/python:3.12-slim}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        ALL_PROXY: ${ALL_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,redis,mongodb,localagent,host.docker.internal,magic666.top}
+        http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
+        https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
+        all_proxy: ${all_proxy:-${ALL_PROXY:-}}
+        no_proxy: ${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,redis,mongodb,localagent,host.docker.internal,magic666.top}}
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    ports:
+      - "${LOCALAGENT_PORT:-8001}:8000"
+    environment:
+      TZ: Asia/Shanghai
+      APP_NAME: LocalAgent
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,redis,mongodb,localagent,host.docker.internal,magic666.top}
+      http_proxy: ${http_proxy:-${HTTP_PROXY:-}}
+      https_proxy: ${https_proxy:-${HTTPS_PROXY:-}}
+      all_proxy: ${all_proxy:-${ALL_PROXY:-}}
+      no_proxy: ${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,redis,mongodb,localagent,host.docker.internal,magic666.top}}
+      HOST: 0.0.0.0
+      PORT: 8000
+      # Browser-reachable origin used by reveal_file and uploaded artifact URLs.
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8001}
+      DEBUG: "false"
+      REDIS_URL: redis://redis:6379/0
+      MONGODB_URL: mongodb://mongodb:27017
+      MONGODB_DB: localagent
+      CHECKPOINT_BACKEND: mongodb
+      TASK_BACKEND: ${TASK_BACKEND:-arq}
+      ARQ_EMBEDDED_WORKER: ${ARQ_EMBEDDED_WORKER:-true}
+      LOCAL_FAST_AGENT_RUNTIME: ${LOCAL_FAST_AGENT_RUNTIME:-local}
+      LOCAL_SEARCH_AGENT_RUNTIME: ${LOCAL_SEARCH_AGENT_RUNTIME:-deepagents}
+      LOCAL_SEARCH_SANDBOX_ENABLED: ${LOCAL_SEARCH_SANDBOX_ENABLED:-true}
+      LOCAL_SEARCH_SANDBOX_BACKEND: ${LOCAL_SEARCH_SANDBOX_BACKEND:-remote}
+      LOCAL_SANDBOX_COMMAND_ENABLED: ${LOCAL_SANDBOX_COMMAND_ENABLED:-true}
+      LOCAL_SANDBOX_COMMAND_TIMEOUT_SECONDS: ${LOCAL_SANDBOX_COMMAND_TIMEOUT_SECONDS:-20}
+      LOCAL_SANDBOX_COMMAND_MAX_OUTPUT_CHARS: ${LOCAL_SANDBOX_COMMAND_MAX_OUTPUT_CHARS:-12000}
+      LOCAL_SANDBOX_ALLOWED_COMMANDS: ${LOCAL_SANDBOX_ALLOWED_COMMANDS:-pwd,ls,dir,cat,type,head,tail,find,grep,rg,mkdir,python,python3,node,npm,npx,uvx,curl,pytest,mcporter}
+      LOCAL_LLM_API_BASE: ${LOCAL_LLM_API_BASE:-https://magic666.top/v1}
+      LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-gpt-5.4}
+      LOCAL_LLM_MAX_TOKENS: ${LOCAL_LLM_MAX_TOKENS:-2048}
+      ENABLE_IMAGE_GENERATION: ${ENABLE_IMAGE_GENERATION:-false}
+      IMAGE_GENERATION_API_KEY: ${IMAGE_GENERATION_API_KEY:-}
+      IMAGE_GENERATION_BASE_URL: ${IMAGE_GENERATION_BASE_URL:-https://api.openai.com/v1}
+      IMAGE_GENERATION_MODEL: ${IMAGE_GENERATION_MODEL:-gpt-image-2}
+      IMAGE_GENERATION_TIMEOUT: ${IMAGE_GENERATION_TIMEOUT:-600}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-for-localagent-docker-32-bytes}
+      DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:-demo}
+      DEFAULT_ADMIN_PASSWORD: ${DEFAULT_ADMIN_PASSWORD:-demo12345}
+      DEFAULT_ADMIN_DISPLAY_NAME: ${DEFAULT_ADMIN_DISPLAY_NAME:-Local Demo}
+      ENABLE_MCP: ${ENABLE_MCP:-true}
+      MCP_ENCRYPTION_SALT: ${MCP_ENCRYPTION_SALT:-localagent-stable-mcp-salt-change-me}
+      ENABLE_SKILLS: ${ENABLE_SKILLS:-true}
+      ENABLE_MEMORY: ${ENABLE_MEMORY:-false}
+      ENABLE_SANDBOX: ${ENABLE_SANDBOX:-true}
+      SANDBOX_PLATFORM: ${SANDBOX_PLATFORM:-daytona}
+      DAYTONA_API_KEY: ${DAYTONA_API_KEY:-}
+      DAYTONA_SERVER_URL: ${DAYTONA_SERVER_URL:-}
+      DAYTONA_IMAGE: ${DAYTONA_IMAGE:-}
+      SANDBOX_MCP_AUTO_BOOTSTRAP: ${SANDBOX_MCP_AUTO_BOOTSTRAP:-true}
+      SANDBOX_MCP_BOOTSTRAP_TIMEOUT: ${SANDBOX_MCP_BOOTSTRAP_TIMEOUT:-180}
+      SANDBOX_MCP_BOOTSTRAP_COMMAND: ${SANDBOX_MCP_BOOTSTRAP_COMMAND:-if command -v mcporter >/dev/null 2>&1; then exit 0; fi; if command -v npm >/dev/null 2>&1; then npm install -g mcporter; else curl -fsSL https://bun.sh/install | bash && ~/.bun/bin/bun install -g mcporter; fi}
+      E2B_API_KEY: ${E2B_API_KEY:-}
+      E2B_TEMPLATE: ${E2B_TEMPLATE:-base}
+      E2B_TIMEOUT: ${E2B_TIMEOUT:-3600}
+      ENABLE_RECOMMEND_QUESTIONS: "false"
+      ENABLE_MESSAGE_HISTORY: "true"
+      LOG_LEVEL: INFO
+    volumes:
+      - app-data:/app/data
+      - ./frontend:/app/frontend
+      - ./uploads:/app/uploads
+      - ./workspace:/app/workspace
+
+  localagent-test:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_NAME: LocalAgent
+      REDIS_URL: redis://redis:6379/0
+      MONGODB_URL: mongodb://mongodb:27017
+      MONGODB_DB: localagent_test
+      JWT_SECRET_KEY: localagent-test-secret-key-32-bytes
+      MCP_ENCRYPTION_SALT: localagent-test-mcp-salt
+    volumes:
+      - ./tests:/app/tests:ro
+
+volumes:
+  redis-data:
+  mongodb-data:
+  app-data:
