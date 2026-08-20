@@ -62,8 +62,8 @@ def get_mongo_client() -> "AsyncIOMotorClient":
 
         client: AsyncIOMotorClient = AsyncIOMotorClient(
             connection_string,
-            maxPoolSize=20,
-            minPoolSize=2,
+            maxPoolSize=max(1, int(getattr(settings, "MONGODB_POOL_MAX_SIZE", 20))),
+            minPoolSize=max(0, int(getattr(settings, "MONGODB_POOL_MIN_SIZE", 2))),
             connectTimeoutMS=5000,
             serverSelectionTimeoutMS=10000,
             tz_aware=True,

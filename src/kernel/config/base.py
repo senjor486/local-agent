@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     # Redis Settings
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_PASSWORD: Optional[str] = None
+    REDIS_MAX_CONNECTIONS: int = 50
+    REDIS_SOCKET_TIMEOUT_SECONDS: float = 10.0
+    REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS: float = 5.0
 
     # Task execution settings
     TASK_BACKEND: str = "arq"  # local | arq
@@ -128,6 +131,11 @@ class Settings(BaseSettings):
     ARQ_WORKER_MAX_JOBS: int = 64
     ARQ_JOB_TIMEOUT_SECONDS: int = 86400
     TASK_STARTUP_CLEANUP_CONCURRENCY: int = 16
+    TASK_GLOBAL_MAX_CONCURRENT: int = 0  # 0 = unlimited; shared across instances via Redis
+    CHAT_RATE_LIMIT_PER_MINUTE: int = 30
+    CHAT_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 10
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60
 
     # MongoDB Settings
     MONGODB_URL: str = "mongodb://localhost:27017"
@@ -135,6 +143,8 @@ class Settings(BaseSettings):
     MONGODB_USERNAME: str = ""
     MONGODB_PASSWORD: str = ""
     MONGODB_AUTH_SOURCE: str = "admin"
+    MONGODB_POOL_MIN_SIZE: int = 2
+    MONGODB_POOL_MAX_SIZE: int = 20
     MONGODB_SESSIONS_COLLECTION: str = "sessions"
     MONGODB_TRACES_COLLECTION: str = "traces"
     MONGODB_STORE_BATCH_CONCURRENCY: int = 16

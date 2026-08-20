@@ -24,6 +24,8 @@ class LocalMongoStore:
         if self._client is None:
             self._client = MongoClient(
                 _connection_string(),
+                minPoolSize=max(0, int(getattr(settings, "MONGODB_POOL_MIN_SIZE", 2))),
+                maxPoolSize=max(1, int(getattr(settings, "MONGODB_POOL_MAX_SIZE", 20))),
                 serverSelectionTimeoutMS=5000,
                 connectTimeoutMS=5000,
                 uuidRepresentation="standard",

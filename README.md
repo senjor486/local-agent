@@ -99,6 +99,10 @@ LOCAL_LLM_MODEL=your-model-name
 - `ENABLE_SANDBOX`、`SANDBOX_PLATFORM`：沙箱开关及 Daytona/E2B 后端选择。
 - `DAYTONA_API_KEY`、`DAYTONA_SERVER_URL`：使用 Daytona 时的连接配置。
 - `IMAGE_GENERATION_API_KEY`、`IMAGE_GENERATION_BASE_URL`、`IMAGE_GENERATION_MODEL`：图片生成配置。
+- `CHAT_RATE_LIMIT_PER_MINUTE`、`CHAT_RATE_LIMIT_WINDOW_SECONDS`：单用户聊天入口限流。
+- `TASK_GLOBAL_MAX_CONCURRENT`：所有用户共享的 Agent 全局并发上限，`0` 表示不限制。
+- `MONGODB_POOL_MIN_SIZE`、`MONGODB_POOL_MAX_SIZE`：MongoDB 连接池大小。
+- `REDIS_MAX_CONNECTIONS`、`REDIS_SOCKET_TIMEOUT_SECONDS`：Redis 连接池和超时参数。
 
 远程沙箱不可用时，Search/Team 任务会按配置返回实际错误；生产环境不要把真实密钥提交到 Git。`.env` 已被 `.gitignore` 忽略，公开仓库前还应检查提交历史和日志中是否残留密钥。
 
@@ -129,6 +133,10 @@ docker compose --profile test run --rm localagent-test
 ```
 
 测试覆盖运行时协议、任务状态机、事件协议、MongoDB/Redis 契约、MCP 权限、文件交付、部署配置和 API 路由。当前本地基线为 `24 passed, 5 warnings`；warnings 需要结合当前依赖版本和测试输出进一步判断，不应直接当作失败。
+
+## 多人并发部署建议
+
+当前 Compose 默认将 API 和嵌入式 ARQ Worker 放在同一个容器中，适合本地和小规模共享。多人生产部署时，建议将 API、Agent Worker、MongoDB 和 Redis 拆成独立服务，并将 `ARQ_EMBEDDED_WORKER=false`，再通过多个 Worker 实例横向扩展。聊天入口已经通过 Redis 共享限流、用户级并发槽位、全局并发上限和心跳清理来避免单个用户或单个实例耗尽资源。
 
 ## 安全边界
 

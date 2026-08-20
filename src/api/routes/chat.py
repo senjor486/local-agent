@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -11,7 +12,10 @@ from src.api.deps.auth import require_current_user
 from src.infra.auth import UserRecord
 from src.infra.chat.user_message_timestamp import format_user_message_with_timestamp
 from src.infra.local_task import get_local_task_manager
+from src.infra.rate_limit import RedisFixedWindowLimiter
+from src.infra.task.concurrency import ConcurrencyResult, get_concurrency_limiter
 from src.infra.session.service import get_session_service
+from src.kernel.config import settings
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -58,9 +62,22 @@ def _require_owned_session(session_id: str, current_user: UserRecord):
 async def chat_stream(
     request: ChatStreamRequest,
     current_user: UserRecord = Depends(require_current_user),
-) -> dict:
+    ) -> dict:
     service = get_session_service()
     user_id = current_user.id
+    created_session = False
+
+    rate = await RedisFixedWindowLimiter().check(
+        f"chat:user:{user_id}",
+        limit=settings.CHAT_RATE_LIMIT_PER_MINUTE,
+        window_seconds=settings.CHAT_RATE_LIMIT_WINDOW_SECONDS,
+    )
+    if not rate.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many chat requests. Please retry later.",
+            headers={"Retry-After": str(rate.retry_after)},
+        )
 
     if request.session_id:
         session = _require_owned_session(request.session_id, current_user)
@@ -82,38 +99,72 @@ async def chat_stream(
             }
             or None,
         )
+        created_session = True
 
     # Attachments are explicit per request. Do not infer them from words such as
     # "image" or "图片": doing so can leak uploads from another session.
     attachments = list(request.attachments or [])
 
-    run = service.create_run(
-        session_id=session.id,
-        agent_id=request.agent_id,
-        metadata={"recovery": False},
-    )
-    service.add_message(
-        session_id=session.id,
-        run_id=run.id,
-        role="user",
-        content=request.message,
-        attachments=attachments,
-    )
-
-    formatted_message = format_user_message_with_timestamp(
-        request.message,
-        request.user_timezone or "Asia/Shanghai",
-    )
-
-    await get_local_task_manager().submit(
-        session_id=session.id,
-        run_id=run.id,
-        agent_id=request.agent_id,
-        message=formatted_message,
+    reserved_run_id = uuid4().hex
+    concurrency = await get_concurrency_limiter().try_acquire_without_queue(
         user_id=user_id,
-        attachments=attachments,
-        team_id=request.team_id,
+        roles=current_user.roles,
+        run_id=reserved_run_id,
     )
+    if concurrency.result != ConcurrencyResult.STARTED:
+        if created_session:
+            service.delete_session(session.id, user_id=user_id)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "message": "Your active task limit has been reached.",
+                "active_count": concurrency.active_count,
+                "limit": concurrency.max_concurrent,
+                "retry_after": 5,
+            },
+            headers={"Retry-After": "5"},
+        )
+
+    try:
+        run = service.create_run(
+            session_id=session.id,
+            agent_id=request.agent_id,
+            metadata={"recovery": False},
+            run_id=reserved_run_id,
+        )
+        service.add_message(
+            session_id=session.id,
+            run_id=run.id,
+            role="user",
+            content=request.message,
+            attachments=attachments,
+        )
+
+        formatted_message = format_user_message_with_timestamp(
+            request.message,
+            request.user_timezone or "Asia/Shanghai",
+        )
+
+        await get_local_task_manager().submit(
+            session_id=session.id,
+            run_id=run.id,
+            agent_id=request.agent_id,
+            message=formatted_message,
+            user_id=user_id,
+            attachments=attachments,
+            team_id=request.team_id,
+            roles=current_user.roles,
+            concurrency_reserved=True,
+        )
+    except Exception as exc:
+        service.update_run(
+            reserved_run_id,
+            status="failed",
+            error=str(exc),
+            metadata={"recoverable": True, "error_code": type(exc).__name__},
+        )
+        await get_concurrency_limiter().release(user_id, reserved_run_id, dequeue=False)
+        raise
 
     return {
         "session_id": session.id,
@@ -124,6 +175,7 @@ async def chat_stream(
 
 @router.get("/sessions/{session_id}/stream")
 async def session_stream(
+    request: Request,
     session_id: str,
     run_id: str = Query(...),
     current_user: UserRecord = Depends(require_current_user),
@@ -135,6 +187,8 @@ async def session_stream(
             session_id=session_id,
             run_id=run_id,
         ):
+            if await request.is_disconnected():
+                return
             if event.get("event") == "heartbeat":
                 yield ": heartbeat\n\n"
                 continue

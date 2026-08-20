@@ -34,7 +34,6 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY main.py ./
 COPY src ./src
 COPY frontend ./frontend
-COPY docs ./docs
 
 RUN mkdir -p /app/data /app/uploads /app/workspace
 

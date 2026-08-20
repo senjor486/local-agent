@@ -24,6 +24,7 @@ from src.infra.async_utils import run_blocking_io
 from src.infra.session.storage import SessionUpdate
 from src.infra.storage.redis import get_redis_client
 from src.infra.task.constants import HEARTBEAT_TIMEOUT
+from src.kernel.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,14 @@ class UserConcurrencyLimiter:
     def _lock_key(user_id: str) -> str:
         return f"chat:lock:{user_id}"
 
+    @staticmethod
+    def _global_active_key() -> str:
+        return "chat:active:global"
+
+    @staticmethod
+    def _global_lock_key() -> str:
+        return "chat:lock:global"
+
     async def _iter_queue_entries(self, queue_key: str, page_size: int = QUEUE_SCAN_PAGE_SIZE):
         start = 0
         while True:
@@ -186,9 +195,9 @@ class UserConcurrencyLimiter:
         except Exception as e:
             logger.warning(f"Failed to cleanup stale active entries: {e}")
 
-    async def _acquire_user_lock(self, user_id: str) -> tuple[str, str]:
+    async def _acquire_user_lock(self, user_id: str, *, global_lock: bool = False) -> tuple[str, str]:
         """Acquire a short-lived per-user Redis mutex for distributed-safe slot updates."""
-        lock_key = self._lock_key(user_id)
+        lock_key = self._global_lock_key() if global_lock else self._lock_key(user_id)
         token = uuid.uuid4().hex
         deadline = time.monotonic() + USER_LOCK_WAIT_SECONDS
 
@@ -295,6 +304,7 @@ class UserConcurrencyLimiter:
                 self._active_key(user_id),
                 {run_id: time.time()},
             )
+            await self.redis.zadd(self._global_active_key(), {run_id: time.time()})
             return ConcurrencyResponse(
                 result=ConcurrencyResult.STARTED,
                 max_concurrent=max_concurrent,
@@ -336,6 +346,55 @@ class UserConcurrencyLimiter:
             logger.error(f"Concurrency limiter error (fail-open): {e}")
             return ConcurrencyResponse(result=ConcurrencyResult.STARTED)
 
+    async def try_acquire_without_queue(
+        self,
+        user_id: str,
+        roles: list[str],
+        run_id: str,
+    ) -> ConcurrencyResponse:
+        """Reserve a slot for LocalTaskManager without an undrainable queue."""
+        lock_key = token = global_lock_key = global_lock_token = None
+        try:
+            lock_key, token = await self._acquire_user_lock(user_id)
+            global_lock_key, global_lock_token = await self._acquire_user_lock(
+                user_id, global_lock=True
+            )
+            max_concurrent, _ = await self.get_user_limits(roles)
+            global_limit = max(0, int(getattr(settings, "TASK_GLOBAL_MAX_CONCURRENT", 0) or 0))
+            cutoff = time.time() - HEARTBEAT_TIMEOUT
+            await self._cleanup_stale_active(user_id)
+            await self.redis.zremrangebyscore(self._global_active_key(), "-inf", cutoff)
+            active_count = await self._get_active_count(user_id)
+            global_count = await self.redis.zcount(self._global_active_key(), cutoff, "+inf")
+            if max_concurrent is not None and active_count >= max_concurrent:
+                return ConcurrencyResponse(
+                    result=ConcurrencyResult.REJECTED_QUEUE,
+                    max_concurrent=max_concurrent,
+                    active_count=active_count,
+                )
+            if global_limit and global_count >= global_limit:
+                return ConcurrencyResponse(
+                    result=ConcurrencyResult.REJECTED_QUEUE,
+                    max_concurrent=global_limit,
+                    active_count=global_count,
+                )
+            now = time.time()
+            await self.redis.zadd(self._active_key(user_id), {run_id: now})
+            await self.redis.zadd(self._global_active_key(), {run_id: now})
+            return ConcurrencyResponse(
+                result=ConcurrencyResult.STARTED,
+                max_concurrent=max_concurrent or global_limit,
+                active_count=active_count + 1,
+            )
+        except Exception as e:
+            logger.error("Local concurrency limiter error (fail-open): %s", e)
+            return ConcurrencyResponse(result=ConcurrencyResult.STARTED)
+        finally:
+            if global_lock_key and global_lock_token:
+                await self._release_user_lock(global_lock_key, global_lock_token)
+            if lock_key and token:
+                await self._release_user_lock(lock_key, token)
+
     async def release(self, user_id: str, run_id: str, dequeue: bool = True) -> None:
         """Release a concurrency slot and trigger next queued task."""
         dequeued_task: _DequeuedTask | None = None
@@ -364,6 +423,7 @@ class UserConcurrencyLimiter:
     async def _release_active_slot_locked(self, user_id: str, run_id: str) -> None:
         """Release an active slot while the caller already holds the per-user lock."""
         await self.redis.zrem(self._active_key(user_id), run_id)
+        await self.redis.zrem(self._global_active_key(), run_id)
 
     async def refresh(self, user_id: str, run_id: str) -> None:
         """Refresh heartbeat timestamp for an active task.
@@ -376,6 +436,7 @@ class UserConcurrencyLimiter:
                 self._active_key(user_id),
                 {run_id: time.time()},
             )
+            await self.redis.zadd(self._global_active_key(), {run_id: time.time()})
         except Exception as e:
             logger.warning(f"Failed to refresh concurrency entry: {e}")
 

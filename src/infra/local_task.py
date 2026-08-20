@@ -20,6 +20,8 @@ from src.infra.local_sandbox import prepare_local_search_sandbox
 from src.infra.local_sandbox_runtime import SandboxRuntime
 from src.infra.local_tools import execute_local_tool, get_tool_schemas
 from src.infra.session.service import get_session_service
+from src.infra.task.concurrency import get_concurrency_limiter
+from src.infra.task.heartbeat import TaskHeartbeat
 from src.infra.user_settings import get_user_settings_service
 from src.infra.writer.present import Presenter, PresenterConfig
 from src.kernel.config import settings
@@ -1328,6 +1330,7 @@ class LocalTaskManager:
         self._run_info: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self._recovery_locks: dict[str, asyncio.Lock] = {}
+        self._heartbeat = TaskHeartbeat()
 
     @staticmethod
     def _validate_run_artifact_delivery(
@@ -1415,7 +1418,21 @@ class LocalTaskManager:
         recovery_context: dict[str, Any] | None = None,
         recovery_reason: str | None = None,
         team_id: str | None = None,
+        roles: list[str] | None = None,
+        concurrency_reserved: bool = False,
     ) -> str:
+        if not concurrency_reserved:
+            run_id = run_id or __import__("uuid").uuid4().hex
+            concurrency = await get_concurrency_limiter().try_acquire_without_queue(
+                user_id=user_id,
+                roles=roles or [],
+                run_id=run_id,
+            )
+            if concurrency.result.value != "started":
+                raise RuntimeError(
+                    f"chat concurrency limit reached (active={concurrency.active_count}, "
+                    f"limit={concurrency.max_concurrent or 'role/global'})"
+                )
         stream = self._streams.setdefault(
             run_id,
             LocalRunStream(session_id=session_id, run_id=run_id),
@@ -1438,6 +1455,7 @@ class LocalTaskManager:
             "resumed_from_run_id": resumed_from_run_id,
             "recovery_reason": recovery_reason,
             "team_id": team_id,
+            "concurrency_reserved": True,
         }
         get_session_service().update_run(
             run_id,
@@ -1480,6 +1498,7 @@ class LocalTaskManager:
                 )
             )
             self._tasks[run_id] = task
+            await self._heartbeat.start(run_id, user_id=user_id)
             task.add_done_callback(lambda done_task: self._on_done(run_id, done_task))
         return run_id
 
@@ -2098,6 +2117,14 @@ class LocalTaskManager:
 
     def _on_done(self, run_id: str, task: asyncio.Task[None]) -> None:
         self._tasks.pop(run_id, None)
+        info = self._run_info.pop(run_id, {})
+        user_id = info.get("user_id")
+        if user_id and info.get("concurrency_reserved"):
+            async def release_slot() -> None:
+                await self._heartbeat.stop(run_id)
+                await get_concurrency_limiter().release(user_id, run_id)
+
+            asyncio.create_task(release_slot())
         if not task.cancelled():
             try:
                 task.result()
@@ -2284,23 +2311,68 @@ class LocalTaskManager:
             LocalRunStream(session_id=session_id, run_id=run_id),
         )
 
-        replay_index = 0
-        while replay_index < len(stream.events):
-            event = stream.events[replay_index]
-            replay_index += 1
+        service = get_session_service()
+        delivered_ids: set[str] = set()
+
+        def durable_events() -> list[dict[str, Any]]:
+            events: list[dict[str, Any]] = []
+            for record in service.list_run_events(run_id):
+                try:
+                    data = json.loads(record.data_json)
+                except json.JSONDecodeError:
+                    data = {"raw": record.data_json}
+                events.append({"id": record.id, "event": record.event_type, "data": data})
+            return events
+
+        # Read Mongo first so an SSE connection on another API instance can
+        # replay the same durable event stream as the producing instance.
+        for event in durable_events():
+            event_id = str(event.get("id") or "")
+            if event_id:
+                delivered_ids.add(event_id)
             yield event
             if event.get("event") in TERMINAL_EVENTS:
                 return
 
         while not stream.terminal:
             try:
-                event = await asyncio.wait_for(stream.queue.get(), timeout=15)
+                event = await asyncio.wait_for(stream.queue.get(), timeout=1)
             except asyncio.TimeoutError:
+                # Mongo is the cross-process source of truth; the in-memory
+                # queue is only a low-latency optimization for this instance.
+                found_new = False
+                for durable_event in durable_events():
+                    event_id = str(durable_event.get("id") or "")
+                    if event_id and event_id in delivered_ids:
+                        continue
+                    if event_id:
+                        delivered_ids.add(event_id)
+                    found_new = True
+                    yield durable_event
+                    if durable_event.get("event") in TERMINAL_EVENTS:
+                        return
+                if found_new:
+                    continue
                 yield {"event": "heartbeat", "data": {"session_id": session_id, "run_id": run_id}}
                 continue
+            event_id = str(event.get("id") or "")
+            if event_id and event_id in delivered_ids:
+                continue
+            if event_id:
+                delivered_ids.add(event_id)
             yield event
             if event.get("event") in TERMINAL_EVENTS:
                 return
+
+        # A process can terminate between persisting the terminal event and
+        # setting the in-memory flag. Give another instance one final replay.
+        for event in durable_events():
+            event_id = str(event.get("id") or "")
+            if event_id and event_id in delivered_ids:
+                continue
+            if event_id:
+                delivered_ids.add(event_id)
+            yield event
 
     async def cancel_run(self, run_id: str, user_id: str | None = None) -> dict[str, Any]:
         info = self._run_info.get(run_id)

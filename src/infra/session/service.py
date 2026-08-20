@@ -223,10 +223,11 @@ class SessionService:
         session_id: str,
         agent_id: str,
         metadata: dict | None = None,
+        run_id: str | None = None,
     ) -> RunRecord:
         now = _utc_now()
         run = RunRecord(
-            id=uuid4().hex,
+            id=run_id or uuid4().hex,
             session_id=session_id,
             agent_id=agent_id,
             status="running",

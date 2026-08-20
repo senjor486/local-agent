@@ -43,9 +43,11 @@ def _redis_pool_kwargs(*, socket_timeout: Any = _UNSET) -> dict[str, Any]:
     kwargs = {
         "encoding": "utf-8",
         "decode_responses": True,
-        "max_connections": 50,
-        "socket_timeout": 10,
-        "socket_connect_timeout": 5,
+        "max_connections": max(1, int(getattr(settings, "REDIS_MAX_CONNECTIONS", 50))),
+        "socket_timeout": float(getattr(settings, "REDIS_SOCKET_TIMEOUT_SECONDS", 10.0)),
+        "socket_connect_timeout": float(
+            getattr(settings, "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", 5.0)
+        ),
         "retry_on_timeout": True,
     }
     if settings.REDIS_PASSWORD:
