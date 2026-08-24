@@ -4,7 +4,7 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.infra.utils.datetime import utc_now
 
@@ -44,8 +44,7 @@ class Session(SessionBase):
     completed_at: Optional[datetime] = None
     unread_count: int = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SessionCheckpoint(BaseModel):

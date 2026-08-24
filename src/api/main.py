@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
@@ -27,6 +28,23 @@ from src.infra.logging import get_logger
 logger = get_logger(__name__)
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Initialize persistent services and built-in tools once per app lifespan."""
+    session_service = get_session_service()
+    session_service.initialize()
+    reconciled = session_service.reconcile_interrupted_active_runs()
+    if reconciled:
+        logger.warning("Reconciled %s interrupted local run(s) on startup", reconciled)
+    try:
+        await RoleStorage().init_default_roles()
+    except Exception as exc:
+        logger.warning("Role initialization failed; permissions may be unavailable: %s", exc)
+    register_builtin_tools()
+    get_auth_service().ensure_default_user()
+    yield
+
+
 def _load_optional_router(module_name: str, router_name: str = "router"):
     try:
         module = __import__(module_name, fromlist=[router_name])
@@ -36,7 +54,7 @@ def _load_optional_router(module_name: str, router_name: str = "router"):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title=settings.APP_NAME)
+    app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -61,20 +79,6 @@ def create_app() -> FastAPI:
     upload_router = _load_optional_router("src.api.routes.upload")
     if upload_router is not None:
         app.include_router(upload_router, prefix="/api/upload")
-
-    @app.on_event("startup")
-    async def startup() -> None:
-        session_service = get_session_service()
-        session_service.initialize()
-        reconciled = session_service.reconcile_interrupted_active_runs()
-        if reconciled:
-            logger.warning("Reconciled %s interrupted local run(s) on startup", reconciled)
-        try:
-            await RoleStorage().init_default_roles()
-        except Exception as exc:
-            logger.warning("Role initialization failed; permissions may be unavailable: %s", exc)
-        register_builtin_tools()
-        get_auth_service().ensure_default_user()
 
     frontend_dir = settings.frontend_dir
 
