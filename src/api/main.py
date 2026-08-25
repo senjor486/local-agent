@@ -14,6 +14,7 @@ from src.api.routes.admin_mcp import router as admin_mcp_router
 from src.api.routes.chat import router as chat_router
 from src.api.routes.health import router as health_router
 from src.api.routes.projects import router as projects_router
+from src.api.routes.persona_preset import router as persona_preset_router
 from src.api.routes.sessions import router as session_router
 from src.api.routes.settings import router as settings_router
 from src.api.routes.teams import router as teams_router
@@ -66,6 +67,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(session_router)
     app.include_router(projects_router)
+    app.include_router(persona_preset_router)
     app.include_router(chat_router)
     app.include_router(settings_router)
     app.include_router(teams_router)

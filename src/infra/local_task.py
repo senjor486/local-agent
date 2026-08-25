@@ -176,6 +176,8 @@ class LocalSkeletonAgent:
                 user_runtime_settings=user_runtime_settings,
                 runtime_info=runtime_info,
                 recovery_context=recovery_context,
+                persona_system_prompt=kwargs.get("persona_system_prompt"),
+                enabled_skills=kwargs.get("enabled_skills"),
             )
             streamed_by_llm = True
         else:
@@ -203,6 +205,8 @@ class LocalSkeletonAgent:
         user_runtime_settings: Any | None = None,
         runtime_info: dict[str, Any] | None = None,
         recovery_context: dict[str, Any] | None = None,
+        persona_system_prompt: str | None = None,
+        enabled_skills: list[str] | None = None,
     ) -> ToolCallOutcome:
         try:
             import httpx
@@ -217,6 +221,8 @@ class LocalSkeletonAgent:
             {"role": "system", "content": self.profile.system_prompt},
             {"role": "user", "content": message},
         ]
+        if persona_system_prompt:
+            messages.insert(1, {"role": "system", "content": persona_system_prompt})
         if recovery_context:
             messages.insert(
                 1,
@@ -244,7 +250,12 @@ class LocalSkeletonAgent:
                     ),
                 },
             )
-        skills_prompt = get_user_settings_service().build_skills_prompt(user_id)
+        if enabled_skills is not None:
+            skills_prompt = get_user_settings_service().build_skills_prompt(
+                user_id, enabled_skills=enabled_skills
+            )
+        else:
+            skills_prompt = get_user_settings_service().build_skills_prompt(user_id)
         if skills_prompt:
             messages.insert(1, {"role": "system", "content": skills_prompt})
         if sandbox_context:
@@ -1121,6 +1132,8 @@ def _build_initial_run_todo_event(
         agent_id: str,
         message: str,
         team_id: str | None = None,
+        persona_system_prompt: str | None = None,
+        enabled_skills: list[str] | None = None,
     ) -> dict[str, Any]:
         del message
         if agent_id == "team":
@@ -1418,6 +1431,8 @@ class LocalTaskManager:
         recovery_context: dict[str, Any] | None = None,
         recovery_reason: str | None = None,
         team_id: str | None = None,
+        persona_system_prompt: str | None = None,
+        enabled_skills: list[str] | None = None,
         roles: list[str] | None = None,
         concurrency_reserved: bool = False,
     ) -> str:
@@ -1444,8 +1459,16 @@ class LocalTaskManager:
             "user_id": user_id,
             "runtime_mode": self._runtime_mode_for_agent(agent_id),
             "tool_names": list(get_local_agent_profile(agent_id).tools),
-            "skills": user_runtime_settings.enabled_skills,
-            "skills_enabled": user_runtime_settings.skills_enabled,
+            "skills": (
+                enabled_skills
+                if enabled_skills is not None
+                else user_runtime_settings.enabled_skills
+            ),
+            "skills_enabled": bool(
+                enabled_skills
+                if enabled_skills is not None
+                else user_runtime_settings.skills_enabled
+            ),
             "mcp_enabled": bool(settings.ENABLE_MCP),
             "mcp_loaded": False,
             "mcp_tool_count": 0,
@@ -1455,6 +1478,8 @@ class LocalTaskManager:
             "resumed_from_run_id": resumed_from_run_id,
             "recovery_reason": recovery_reason,
             "team_id": team_id,
+            "persona_system_prompt": persona_system_prompt,
+            "enabled_skills": enabled_skills,
             "concurrency_reserved": True,
         }
         get_session_service().update_run(
@@ -1495,6 +1520,8 @@ class LocalTaskManager:
                     resumed_from_run_id=resumed_from_run_id,
                     recovery_reason=recovery_reason,
                     team_id=team_id,
+                    persona_system_prompt=persona_system_prompt,
+                    enabled_skills=enabled_skills,
                 )
             )
             self._tasks[run_id] = task
@@ -1612,6 +1639,8 @@ class LocalTaskManager:
         resumed_from_run_id: str | None = None,
         recovery_reason: str | None = None,
         team_id: str | None = None,
+        persona_system_prompt: str | None = None,
+        enabled_skills: list[str] | None = None,
     ) -> None:
         service = get_session_service()
         run_info = self._run_info.setdefault(run_id, {})
@@ -1753,6 +1782,8 @@ class LocalTaskManager:
                 runtime_info=run_info,
                 recovery_context=recovery_context,
                 team_id=team_id,
+                persona_system_prompt=persona_system_prompt,
+                enabled_skills=enabled_skills,
             ):
                 await presenter.save_event(event)
 
@@ -2491,6 +2522,16 @@ class LocalTaskManager:
             recovery_context=recovery_context,
             recovery_reason=recovery_reason,
             team_id=metadata.get("team_id"),
+            persona_system_prompt=(
+                (metadata.get("persona_snapshot") or {}).get("system_prompt")
+                if isinstance(metadata.get("persona_snapshot"), dict)
+                else None
+            ),
+            enabled_skills=(
+                (metadata.get("persona_snapshot") or {}).get("skill_names")
+                if isinstance(metadata.get("persona_snapshot"), dict)
+                else None
+            ),
         )
         return {
             "success": True,

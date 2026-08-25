@@ -78,6 +78,7 @@
           <div class="composer-row">
             <label class="select-field">Agent<select id="agent"></select></label>
             <label id="team-select-field" class="select-field hidden">Team<select id="team"><option value="">未选择团队</option></select></label>
+            <label class="select-field">Persona<select id="persona"><option value="">不使用 Persona</option></select></label>
             <div class="run-meta">
               <button id="team-picker-button" class="ghost-button team-picker-button hidden" type="button">团队：未指定</button>
               <button id="add-image" class="ghost-button" type="button">添加图片</button>
@@ -95,6 +96,31 @@
         </header>
 
         <div class="settings-layout">
+          <section class="settings-card">
+            <div class="section-title">
+              <div><p class="eyebrow">角色广场</p><h2>Persona</h2></div>
+              <button id="show-persona-form" class="mini-button" type="button">新建角色</button>
+            </div>
+            <form id="persona-form" class="settings-form hidden">
+              <input type="hidden" name="id" />
+              <label>名称<input name="name" maxlength="80" required /></label>
+              <label>简介<input name="description" maxlength="500" /></label>
+              <label>标签<input name="tags" placeholder="例如：写作, 代码" /></label>
+              <label>系统提示词<textarea name="system_prompt" rows="8" required></textarea></label>
+              <label>绑定 Skills<input name="skill_names" placeholder="用逗号分隔，可选" /></label>
+              <div class="settings-actions">
+                <button class="primary-button" type="submit">保存角色</button>
+                <button id="cancel-persona-form" class="ghost-button" type="button">取消</button>
+              </div>
+              <div id="persona-form-note" class="settings-note"></div>
+            </form>
+            <div class="settings-actions">
+              <input id="persona-search" placeholder="搜索名称、简介或标签" />
+              <button id="refresh-personas" class="ghost-button" type="button">刷新</button>
+            </div>
+            <div id="persona-list" class="resource-list"></div>
+          </section>
+
           <section class="settings-card">
             <div class="section-title">
               <div><p class="eyebrow">模型</p><h2>模型配置</h2></div>

@@ -466,9 +466,17 @@ class UserSettingsService:
         self._write_full(user_id, config)
         return self.list_skills(user_id)
 
-    def build_skills_prompt(self, user_id: str) -> str:
+    def build_skills_prompt(
+        self,
+        user_id: str,
+        *,
+        enabled_skills: list[str] | None = None,
+    ) -> str:
         """Build LocalAgent-style progressive-disclosure skills prompt."""
         skills = self.get(user_id).enabled_skill_items()
+        if enabled_skills is not None:
+            allowed = set(enabled_skills)
+            skills = [skill for skill in skills if skill.get("name") in allowed]
         if not skills:
             return ""
 

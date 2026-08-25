@@ -38,6 +38,8 @@ let historyLoadAbort = null;
 let historyLoadVersion = 0;
 let runEventSyncTimer = null;
 const renderedRunEventIds = new Set();
+let personaPresets = [];
+let activePersonaPresetId = "";
 let activeApprovals = [];
 let activeApprovalIndex = 0;
 let currentRunStatus = "idle";
@@ -2278,6 +2280,8 @@ async function openSession(sessionId) {
   currentRunId = detail.runs.length ? detail.runs.at(-1).id : null;
   $("active-session").textContent = detail.session.title;
   $("agent").value = detail.session.agent_id;
+  activePersonaPresetId = detail.session.metadata?.persona_preset_id || "";
+  renderPersonaPresets();
   selectedTeamId = detail.session.metadata?.team_id || null;
   selectedProjectId = detail.session.metadata?.project_id || null;
   renderProjects(projectsCache);
@@ -2408,6 +2412,8 @@ async function submitMessage(message) {
       team_id: $("agent").value === "team" ? selectedTeamId || null : null,
       project_id: selectedProjectId === "favorites" ? null : selectedProjectId,
       session_id: currentSessionId,
+      persona_preset_id: activePersonaPresetId || null,
+      clear_persona: !activePersonaPresetId && Boolean(currentSessionId),
       user_timezone: browserTimeZone(),
       attachments,
     }),
@@ -2472,10 +2478,87 @@ async function handleAuthSubmit(path, form) {
 }
 
 async function loadSettingsPage() {
-  const loaders = [loadLlmSettings(), loadMcpServers(), loadSkills(), loadMemories()];
+  const loaders = [loadLlmSettings(), loadMcpServers(), loadSkills(), loadMemories(), loadPersonas()];
   if (isAdminUser()) loaders.push(loadAdminMcpServers());
   else $("admin-mcp-card")?.classList.add("hidden");
   await Promise.all(loaders);
+}
+
+function renderPersonaPresets() {
+  const list = $("persona-list");
+  const picker = $("persona");
+  if (!list || !picker) return;
+  const query = ($("persona-search")?.value || "").trim().toLowerCase();
+  const visible = personaPresets.filter((item) =>
+    !query ||
+    [item.name, item.description, ...(item.tags || [])].join(" ").toLowerCase().includes(query)
+  );
+  picker.innerHTML = `<option value="">不使用 Persona</option>${
+    personaPresets.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("")
+  }`;
+  picker.value = activePersonaPresetId;
+  list.innerHTML = visible.map((item) => `
+    <article class="resource-item">
+      <div><strong>${escapeHtml(item.avatar || "◉")} ${escapeHtml(item.name)}</strong>
+      <p>${escapeHtml(item.description || "暂无简介")}</p>
+      <small>${escapeHtml((item.tags || []).join(" · "))}</small></div>
+      <div class="settings-actions">
+        <button class="mini-button" data-persona-use="${escapeHtml(item.id)}">使用</button>
+        <button class="mini-button" data-persona-edit="${escapeHtml(item.id)}">编辑</button>
+        <button class="mini-button danger-button" data-persona-delete="${escapeHtml(item.id)}">删除</button>
+      </div>
+    </article>`).join("") || '<div class="empty-state compact">暂无 Persona</div>';
+}
+
+async function loadPersonas() {
+  const response = await apiFetch("/api/persona-presets/?limit=200");
+  if (!response.ok) return;
+  const data = await response.json();
+  personaPresets = data.presets || [];
+  renderPersonaPresets();
+}
+
+function resetPersonaForm() {
+  const form = $("persona-form");
+  if (!form) return;
+  form.reset();
+  form.elements.id.value = "";
+  $("persona-form-note").textContent = "";
+}
+
+function editPersonaPreset(item) {
+  if (!item) return;
+  const form = $("persona-form");
+  form.classList.remove("hidden");
+  form.elements.id.value = item.id;
+  form.elements.name.value = item.name || "";
+  form.elements.description.value = item.description || "";
+  form.elements.tags.value = (item.tags || []).join(", ");
+  form.elements.system_prompt.value = item.system_prompt || "";
+  form.elements.skill_names.value = (item.skill_names || []).join(", ");
+}
+
+async function savePersonaForm(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const id = form.elements.id.value;
+  const payload = {
+    name: form.elements.name.value.trim(),
+    description: form.elements.description.value.trim(),
+    tags: form.elements.tags.value.split(",").map((value) => value.trim()).filter(Boolean),
+    system_prompt: form.elements.system_prompt.value.trim(),
+    skill_names: form.elements.skill_names.value.split(",").map((value) => value.trim()).filter(Boolean),
+  };
+  const response = await apiFetch(
+    id ? `/api/persona-presets/${encodeURIComponent(id)}` : "/api/persona-presets/",
+    { method: id ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+  );
+  $("persona-form-note").textContent = response.ok ? "已保存。" : "保存失败。";
+  if (response.ok) {
+    resetPersonaForm();
+    $("persona-form").classList.add("hidden");
+    await loadPersonas();
+  }
 }
 
 function isAdminUser() {
@@ -3679,6 +3762,7 @@ async function bootApp() {
   updateRuntimeViews();
   await loadAgents();
   await loadTeams();
+  await loadPersonas();
   await loadProjects();
   await loadSessions();
   await loadPendingApprovals();
@@ -3714,6 +3798,9 @@ on("agent", "change", () => {
   $("active-agent-label").textContent = agentLabels[$("agent").value] || $("agent").value;
   updateTeamSelectorVisibility();
 });
+on("persona", "change", (event) => {
+  activePersonaPresetId = event.target.value || "";
+});
 on("team", "change", () => {
   selectedTeamId = $("team").value || null;
   updateTeamPickerVisibility();
@@ -3734,6 +3821,32 @@ on("logout-button", "click", clearAuth);
 on("user-menu-button", "click", () => $("user-menu").classList.toggle("hidden"));
 on("open-settings", "click", showSettingsView);
 on("back-to-chat", "click", showChatView);
+on("show-persona-form", "click", () => {
+  resetPersonaForm();
+  $("persona-form").classList.remove("hidden");
+});
+on("cancel-persona-form", "click", () => $("persona-form").classList.add("hidden"));
+on("persona-form", "submit", savePersonaForm);
+on("refresh-personas", "click", loadPersonas);
+on("persona-search", "input", renderPersonaPresets);
+document.addEventListener("click", async (event) => {
+  const target = event.target.closest("[data-persona-use], [data-persona-edit], [data-persona-delete]");
+  if (!target) return;
+  const useId = target.dataset.personaUse;
+  const editId = target.dataset.personaEdit;
+  const deleteId = target.dataset.personaDelete;
+  if (useId) {
+    activePersonaPresetId = useId;
+    renderPersonaPresets();
+    showChatView();
+  } else if (editId) {
+    editPersonaPreset(personaPresets.find((item) => item.id === editId));
+  } else if (deleteId && window.confirm("删除这个 Persona？")) {
+    await apiFetch(`/api/persona-presets/${encodeURIComponent(deleteId)}`, { method: "DELETE" });
+    if (activePersonaPresetId === deleteId) activePersonaPresetId = "";
+    await loadPersonas();
+  }
+});
 on("show-llm-form", "click", () => togglePanel("llm-settings-form", "show-llm-form", "收起", "添加模型"));
 on("llm-settings-form", "submit", saveLlmSettings);
 on("show-mcp-form", "click", () => {

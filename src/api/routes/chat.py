@@ -15,6 +15,9 @@ from src.infra.local_task import get_local_task_manager
 from src.infra.rate_limit import RedisFixedWindowLimiter
 from src.infra.task.concurrency import ConcurrencyResult, get_concurrency_limiter
 from src.infra.session.service import get_session_service
+from src.infra.persona_preset.manager import PersonaPresetManager
+from src.kernel.exceptions import AuthorizationError, NotFoundError
+from src.kernel.schemas.persona_preset import PersonaPresetSnapshot
 from src.kernel.config import settings
 
 
@@ -29,6 +32,9 @@ class ChatStreamRequest(BaseModel):
     project_id: str | None = None
     user_timezone: str | None = None
     attachments: list[dict] = Field(default_factory=list)
+    persona_preset_id: str | None = None
+    persona_snapshot: PersonaPresetSnapshot | None = None
+    clear_persona: bool = False
 
 
 def _sse(event: dict) -> str:
@@ -58,6 +64,29 @@ def _require_owned_session(session_id: str, current_user: UserRecord):
     return session
 
 
+async def _resolve_persona(
+    request: ChatStreamRequest,
+    current_user: UserRecord,
+    *,
+    session_snapshot: dict | None = None,
+) -> PersonaPresetSnapshot | None:
+    if request.clear_persona:
+        return None
+    if not request.persona_preset_id:
+        raw = session_snapshot
+        return PersonaPresetSnapshot.model_validate(raw) if isinstance(raw, dict) else None
+    try:
+        return await PersonaPresetManager().use_preset(
+            request.persona_preset_id,
+            user_id=current_user.id,
+            is_admin="admin" in set(current_user.roles or []),
+        )
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="persona_preset_not_found") from exc
+    except AuthorizationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
 @router.post("/stream")
 async def chat_stream(
     request: ChatStreamRequest,
@@ -81,6 +110,33 @@ async def chat_stream(
 
     if request.session_id:
         session = _require_owned_session(request.session_id, current_user)
+        snapshot = await _resolve_persona(
+            request, current_user, session_snapshot=session.metadata.get("persona_snapshot")
+        )
+        if snapshot is not None:
+            request.persona_snapshot = snapshot
+            request.persona_preset_id = snapshot.preset_id
+            service.merge_session_metadata(
+                session.id,
+                {
+                    "persona_preset_id": snapshot.preset_id,
+                    "persona_preset_name": snapshot.name,
+                    "persona_avatar": snapshot.avatar,
+                    "persona_snapshot": snapshot.model_dump(mode="json"),
+                    "enabled_skills": snapshot.skill_names,
+                },
+            )
+        elif request.clear_persona:
+            service.merge_session_metadata(
+                session.id,
+                {
+                    "persona_preset_id": None,
+                    "persona_preset_name": None,
+                    "persona_avatar": None,
+                    "persona_snapshot": None,
+                    "enabled_skills": None,
+                },
+            )
         if request.team_id:
             service.merge_session_metadata(session.id, {"team_id": request.team_id})
     else:
@@ -89,15 +145,26 @@ async def chat_stream(
 
             if get_local_project_service().get(request.project_id, user_id) is None:
                 raise HTTPException(status_code=404, detail="Project not found")
+        request.persona_snapshot = await _resolve_persona(request, current_user)
+        session_metadata = {
+            **({"team_id": request.team_id} if request.team_id else {}),
+            **({"project_id": request.project_id} if request.project_id else {}),
+        }
+        if request.persona_snapshot is not None:
+            session_metadata.update(
+                {
+                    "persona_preset_id": request.persona_snapshot.preset_id,
+                    "persona_preset_name": request.persona_snapshot.name,
+                    "persona_avatar": request.persona_snapshot.avatar,
+                    "persona_snapshot": request.persona_snapshot.model_dump(mode="json"),
+                    "enabled_skills": request.persona_snapshot.skill_names,
+                }
+            )
         session = service.create_session(
             user_id=user_id,
             agent_id=request.agent_id,
             title=_default_title(request.message),
-            metadata={
-                **({"team_id": request.team_id} if request.team_id else {}),
-                **({"project_id": request.project_id} if request.project_id else {}),
-            }
-            or None,
+            metadata=session_metadata or None,
         )
         created_session = True
 
@@ -153,6 +220,12 @@ async def chat_stream(
             user_id=user_id,
             attachments=attachments,
             team_id=request.team_id,
+            persona_system_prompt=(
+                request.persona_snapshot.system_prompt if request.persona_snapshot else None
+            ),
+            enabled_skills=(
+                request.persona_snapshot.skill_names if request.persona_snapshot else None
+            ),
             roles=current_user.roles,
             concurrency_reserved=True,
         )
