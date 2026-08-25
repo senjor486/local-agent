@@ -5,6 +5,7 @@ LocalAgent 是一个面向通用 LLM Agent 场景的 Agent Runtime 与 Web 工�
 ## 核心能力
 
 - **三类 Agent**：`Fast` 适合普通对话和轻量任务；`Search` 适合规划、搜索、文件操作和沙箱执行；`Team` 负责角色拆分、子任务执行和结果汇总。
+- **Persona 角色系统**：支持角色创建、编辑、复制、收藏、置顶和使用，并将角色配置注入 `Fast`、`Search` 和 `Team` Agent。
 - **Agent Runtime**：基于 LangGraph 组织状态流转，使用 DeepAgents 提供规划、Todo、工具和长任务执行能力。
 - **任务生命周期**：记录 `session_id`、`run_id` 和任务状态，支持运行、取消、失败、重试和从 checkpoint 恢复。
 - **持久化与缓存**：MongoDB 保存用户、项目、会话、消息、事件、运行记录、Store 和 checkpoint；Redis 用于缓存、事件分发、心跳和任务协调。
@@ -15,6 +16,12 @@ LocalAgent 是一个面向通用 LLM Agent 场景的 Agent Runtime 与 Web 工�
 - **文件交付**：支持上传、图片输入、图片生成、`reveal_file`、`reveal_project`、下载和项目预览。
 - **模型配置**：前端可以配置多个模型，分别设置 URL、API Key、模型名和启用状态。
 - **Web 工作台**：管理项目、会话、运行记录、模型、MCP、Skill、Team、记忆和生成产物。
+
+## Persona 角色系统
+
+Persona 用于将一组可复用的角色设定绑定到聊天运行中，包含名称、头像、描述、标签、系统提示词、开场问题和允许使用的 Skill。用户可以在角色广场创建和管理自己的 Persona，也可以使用管理员发布的公共 Persona。
+
+使用 Persona 发起会话时，LocalAgent 会生成不可变的 Persona Snapshot 并保存到 Session metadata；后续恢复历史会话时继续使用原始快照，避免角色修改影响既有对话。Persona 的系统提示词会注入 Agent Runtime，绑定的 Skill 则作为白名单参与加载；Team 模式还支持为不同团队成员配置不同 Persona。
 
 ## 技术栈
 
