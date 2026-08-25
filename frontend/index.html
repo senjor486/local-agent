@@ -104,9 +104,11 @@
             <form id="persona-form" class="settings-form hidden">
               <input type="hidden" name="id" />
               <label>名称<input name="name" maxlength="80" required /></label>
+              <label>头像<input name="avatar" maxlength="200" placeholder="emoji 或图片 URL，可选" /></label>
               <label>简介<input name="description" maxlength="500" /></label>
               <label>标签<input name="tags" placeholder="例如：写作, 代码" /></label>
               <label>系统提示词<textarea name="system_prompt" rows="8" required></textarea></label>
+              <label>开场问题<textarea name="starter_prompts" rows="4" placeholder="每行一个开场问题，可选"></textarea></label>
               <label>绑定 Skills<input name="skill_names" placeholder="用逗号分隔，可选" /></label>
               <div class="settings-actions">
                 <button class="primary-button" type="submit">保存角色</button>

@@ -71,8 +71,19 @@ class PersonaPresetStorage:
 
             client = get_mongo_client()
             db = client[settings.MONGODB_DB]
-            self._user_collection = db["users"]
+            # LocalAgent auth stores users in local_users with string UUID ids.
+            self._user_collection = db["local_users"]
         return self._user_collection
+
+    @staticmethod
+    def _user_query(user_id: str) -> dict[str, Any]:
+        """Match both current string ids and legacy ObjectId-based users."""
+        query: dict[str, Any] = {"$or": [{"id": user_id}, {"_id": user_id}]}
+        try:
+            query["$or"].append({"_id": ObjectId(user_id)})
+        except Exception:
+            pass
+        return query
 
     _REQUIRED_DEFAULTS: dict[str, Any] = {
         "name": "Untitled",
@@ -147,7 +158,7 @@ class PersonaPresetStorage:
 
     async def _get_user_preset_preference(self, user_id: str) -> dict[str, list[str]]:
         doc = await self.user_collection.find_one(
-            {"_id": ObjectId(user_id)},
+            self._user_query(user_id),
             {"metadata.pinned_preset_ids": 1, "metadata.favorite_preset_ids": 1},
         )
         metadata = (doc or {}).get("metadata") or {}
@@ -164,7 +175,7 @@ class PersonaPresetStorage:
 
     async def _set_user_preset_preference(self, user_id: str, pref: dict[str, list[str]]) -> None:
         await self.user_collection.update_one(
-            {"_id": ObjectId(user_id)},
+            self._user_query(user_id),
             {
                 "$set": {
                     "metadata.pinned_preset_ids": pref["pinned"],

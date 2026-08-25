@@ -2512,7 +2512,12 @@ function renderPersonaPresets() {
 
 async function loadPersonas() {
   const response = await apiFetch("/api/persona-presets/?limit=200");
-  if (!response.ok) return;
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    const note = $("persona-form-note");
+    if (note) note.textContent = data.detail || `角色加载失败（HTTP ${response.status}）`;
+    return;
+  }
   const data = await response.json();
   personaPresets = data.presets || [];
   renderPersonaPresets();
@@ -2532,9 +2537,13 @@ function editPersonaPreset(item) {
   form.classList.remove("hidden");
   form.elements.id.value = item.id;
   form.elements.name.value = item.name || "";
+  form.elements.avatar.value = item.avatar || "";
   form.elements.description.value = item.description || "";
   form.elements.tags.value = (item.tags || []).join(", ");
   form.elements.system_prompt.value = item.system_prompt || "";
+  form.elements.starter_prompts.value = (item.starter_prompts || [])
+    .map((prompt) => typeof prompt.text === "string" ? prompt.text : Object.values(prompt.text || {}).join(" / "))
+    .join("\n");
   form.elements.skill_names.value = (item.skill_names || []).join(", ");
 }
 
@@ -2544,20 +2553,34 @@ async function savePersonaForm(event) {
   const id = form.elements.id.value;
   const payload = {
     name: form.elements.name.value.trim(),
+    avatar: form.elements.avatar.value.trim() || null,
     description: form.elements.description.value.trim(),
     tags: form.elements.tags.value.split(",").map((value) => value.trim()).filter(Boolean),
     system_prompt: form.elements.system_prompt.value.trim(),
+    starter_prompts: form.elements.starter_prompts.value
+      .split("\n")
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .map((text) => ({ text })),
     skill_names: form.elements.skill_names.value.split(",").map((value) => value.trim()).filter(Boolean),
   };
-  const response = await apiFetch(
-    id ? `/api/persona-presets/${encodeURIComponent(id)}` : "/api/persona-presets/",
-    { method: id ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
-  );
-  $("persona-form-note").textContent = response.ok ? "已保存。" : "保存失败。";
-  if (response.ok) {
+  try {
+    const response = await apiFetch(
+      id ? `/api/persona-presets/${encodeURIComponent(id)}` : "/api/persona-presets/",
+      { method: id ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      $("persona-form-note").textContent =
+        data.detail || `保存失败（HTTP ${response.status}）`;
+      return;
+    }
+    $("persona-form-note").textContent = "已保存。";
     resetPersonaForm();
     $("persona-form").classList.add("hidden");
     await loadPersonas();
+  } catch (error) {
+    $("persona-form-note").textContent = error.message || "保存失败。";
   }
 }
 
