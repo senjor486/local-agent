@@ -144,10 +144,3 @@ docker compose --profile test run --rm localagent-test
 ## 多人并发部署建议
 
 当前 Compose 默认将 API 和嵌入式 ARQ Worker 放在同一个容器中，适合本地和小规模共享。多人生产部署时，建议将 API、Agent Worker、MongoDB 和 Redis 拆成独立服务，并将 `ARQ_EMBEDDED_WORKER=false`，再通过多个 Worker 实例横向扩展。聊天入口已经通过 Redis 共享限流、用户级并发槽位、全局并发上限和心跳清理来避免单个用户或单个实例耗尽资源。
-
-## 安全边界
-
-- 不要提交 `.env`、API Key、上传文件、沙箱工作区和数据库数据。
-- 生产环境必须修改 `JWT_SECRET_KEY`、默认管理员密码和 MCP 加密盐。
-- 沙箱命令通过允许列表、超时和输出长度限制控制；MCP、Skill 和文件能力还受到用户权限与启用状态约束。
-- 公开 GitHub 仓库前，如果密钥曾经出现在聊天、终端或提交历史中，应立即撤销并重新生成。
