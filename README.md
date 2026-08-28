@@ -139,7 +139,7 @@ uv run pytest -q
 docker compose --profile test run --rm localagent-test
 ```
 
-测试覆盖运行时协议、任务状态机、事件协议、MongoDB/Redis 契约、MCP 权限、文件交付、部署配置和 API 路由。当前本地基线为 `24 passed, 5 warnings`；warnings 需要结合当前依赖版本和测试输出进一步判断，不应直接当作失败。
+测试覆盖运行时协议、任务状态机、事件协议、MongoDB/Redis 契约、MCP 权限、文件交付、部署配置和 API 路由。当前测试基线为 `30 passed`。
 
 ## 多人并发部署建议
 
