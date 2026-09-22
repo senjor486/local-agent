@@ -22,6 +22,7 @@ from src.infra.local_tools import execute_local_tool, get_tool_schemas
 from src.infra.session.service import get_session_service
 from src.infra.task.concurrency import get_concurrency_limiter
 from src.infra.task.heartbeat import TaskHeartbeat
+from src.infra.task.tool_ledger import ToolExecutionLedger
 from src.infra.user_settings import get_user_settings_service
 from src.infra.writer.present import Presenter, PresenterConfig
 from src.kernel.config import settings
@@ -1261,15 +1262,58 @@ def _build_initial_run_todo_event(
         user_id: str,
         sandbox_context: dict[str, Any],
         mcp_bridge: LocalMCPBridge,
-    ) -> str:
+    ) -> ToolCallOutcome:
         tool_name = tool_call.get("function", {}).get("name", "")
         arguments_raw = tool_call.get("function", {}).get("arguments") or "{}"
         try:
             arguments = json.loads(arguments_raw)
         except json.JSONDecodeError:
             arguments = {}
+        tool_call_id = str(tool_call.get("id") or "")
+        if not tool_call_id:
+            tool_call_id = f"call_{ToolExecutionLedger.arguments_hash(arguments)[:16]}"
         tool_source = "mcp" if mcp_bridge.has_tool(tool_name) else "local"
         tool_metadata = mcp_bridge.metadata(tool_name) if tool_source == "mcp" else {}
+
+        ledger = ToolExecutionLedger.from_shared_client()
+        ledger_result = None
+        try:
+            ledger_result = await ledger.acquire(
+                session_id,
+                tool_call_id,
+                tool_name,
+                arguments,
+                presenter.run_id,
+            )
+        except Exception:
+            # Redis is a recovery aid; an unavailable ledger must not make tools unusable.
+            ledger_result = None
+
+        if ledger_result is not None and not ledger_result.acquired:
+            record = ledger_result.record
+            if ledger_result.replay:
+                if record.status == "succeeded":
+                    return ToolCallOutcome(content=record.result or "", success=True)
+                return ToolCallOutcome(
+                    content=record.result or record.error or "Tool failed",
+                    success=False,
+                    error=record.error,
+                )
+            if ledger_result.conflict:
+                error = "Tool call id was reused with different arguments."
+                return ToolCallOutcome(content=error, success=False, error=error)
+            if ledger_result.busy:
+                error = "Tool call is already running under another worker lease."
+                return ToolCallOutcome(content=error, success=False, error=error)
+
+        idempotency_key = f"{session_id}:{tool_call_id}"
+        if tool_source == "mcp":
+            mcp_tool = mcp_bridge.tools.get(tool_name)
+            schema = (mcp_tool.parameters if mcp_tool else {}) or {}
+            properties = schema.get("properties") or {}
+            if "idempotency_key" in properties or schema.get("additionalProperties", True):
+                arguments = {**arguments, "idempotency_key": idempotency_key}
+
         await presenter.save_event(
             {
                 "event": "tool:start",
@@ -1278,6 +1322,8 @@ def _build_initial_run_todo_event(
                     "source": tool_source,
                     **tool_metadata,
                     "arguments": arguments,
+                    "tool_call_id": tool_call_id,
+                    "idempotency_key": idempotency_key,
                     "session_id": session_id,
                     "run_id": presenter.run_id,
                 },
@@ -1294,9 +1340,28 @@ def _build_initial_run_todo_event(
                         "session_id": session_id,
                         "run_id": presenter.run_id,
                         "user_id": user_id,
+                        "idempotency_key": idempotency_key,
                         **sandbox_context,
                     },
                 )
+            semantic_error = self._tool_result_error(result)
+            if semantic_error:
+                if ledger_result is not None:
+                    await ledger.mark_failed(ledger_result.record, semantic_error, result=result)
+                await presenter.save_event(
+                    {
+                        "event": "tool:error",
+                        "data": {
+                            "name": tool_name,
+                            "source": tool_source,
+                            **tool_metadata,
+                            "tool_call_id": tool_call_id,
+                            "error": semantic_error,
+                            "content": result,
+                        },
+                    }
+                )
+                return ToolCallOutcome(content=result, success=False, error=semantic_error)
             await presenter.save_event(
                 {
                     "event": "tool:result",
@@ -1304,12 +1369,18 @@ def _build_initial_run_todo_event(
                         "name": tool_name,
                         "source": tool_source,
                         **tool_metadata,
+                        "tool_call_id": tool_call_id,
                         "content": result,
                     },
                 }
             )
+            if ledger_result is not None:
+                await ledger.mark_succeeded(ledger_result.record, result)
+            return ToolCallOutcome(content=result, success=True)
         except Exception as exc:
             result = f"Tool error: {type(exc).__name__}: {exc}"
+            if ledger_result is not None:
+                await ledger.mark_failed(ledger_result.record, result, result=result)
             await presenter.save_event(
                 {
                     "event": "tool:error",
@@ -1317,11 +1388,12 @@ def _build_initial_run_todo_event(
                         "name": tool_name,
                         "source": tool_source,
                         **tool_metadata,
+                        "tool_call_id": tool_call_id,
                         "error": result,
                     },
                 }
             )
-        return result
+            return ToolCallOutcome(content=result, success=False, error=result)
 
     def _extract_message(self, data: dict[str, Any]) -> dict[str, Any]:
         try:
